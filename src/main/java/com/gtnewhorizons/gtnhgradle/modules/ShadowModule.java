@@ -258,6 +258,7 @@ public class ShadowModule implements GTNHModule {
         final Map<String, File> packed = new LinkedHashMap<>();
         final Set<String> entries = new HashSet<>();
         final boolean[] customized = { false };
+        final boolean[] duplicated = { false };
         sj.getRootSpec()
             .walk(spec -> {
                 // Renames and filters run after getSource(), so the paths below don't show them
@@ -280,7 +281,8 @@ public class ShadowModule implements GTNHModule {
                             .append(details.getRelativePath())
                             .getPathString();
                         if (!details.isDirectory()) {
-                            packed.putIfAbsent(name, details.getFile());
+                            // Which copies end up in the jar depends on the duplicates strategy
+                            duplicated[0] |= packed.putIfAbsent(name, details.getFile()) != null;
                         } else if (sj.getIncludeEmptyDirs()) {
                             entries.add(name + "/");
                         }
@@ -289,6 +291,11 @@ public class ShadowModule implements GTNHModule {
         if (customized[0]) {
             sj.getLogger()
                 .info("Not copying the plain jar: custom copy rules, shadowing normally");
+            return null;
+        }
+        if (duplicated[0]) {
+            sj.getLogger()
+                .info("Not copying the plain jar: several files have the same path, shadowing normally");
             return null;
         }
 

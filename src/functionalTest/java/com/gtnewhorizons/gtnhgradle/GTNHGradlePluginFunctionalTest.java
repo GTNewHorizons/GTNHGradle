@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 
 import com.gtnewhorizons.retrofuturagradle.shadow.com.google.common.collect.ImmutableMap;
 import org.gradle.testkit.runner.GradleRunner;
@@ -227,14 +228,14 @@ class GTNHGradlePluginFunctionalTest {
         final String output = createRunner("test", "--dry-run").build()
             .getOutput();
 
-        assertTrue(output.contains(":downgradeJar SKIPPED"), "test should use the downgraded jar");
+        // Without its multi-release entries, as the test JVM would load the original classes for its Java version
+        assertTrue(output.contains(":testDowngradedJar SKIPPED"), "test should use the downgraded jar");
         assertFalse(output.contains(":downgradeMainClasses SKIPPED"), "main classes should not be downgraded twice");
-        // Otherwise the test JVM loads the multi-release copies for its own Java version
-        assertTrue(
+        assertFalse(
             createRunner("printTestJvmArgs").build()
                 .getOutput()
-                .contains("-Djdk.util.jar.enableMultiRelease=false"),
-            "the tests read the downgraded jar, so multi-release has to be off");
+                .contains("enableMultiRelease"),
+            "multi-release applies to every jar on the test classpath, so it should be left alone");
     }
 
     @Test
@@ -950,6 +951,40 @@ class GTNHGradlePluginFunctionalTest {
                 default -> throw new AssertionError(rule);
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "INCLUDE", "FAIL" })
+    void shadowWithDuplicatePaths_keepsItsDuplicatesStrategy(String strategy) throws IOException {
+        setupProject(SHADOW_PROPERTIES_FILE);
+        writeResource("{}");
+        Files.createDirectories(
+            projectDir.toPath()
+                .resolve("src/main/resources"));
+        writeString(new File(projectDir, "src/main/resources/duplicate.txt"), "resources");
+        Files.createDirectories(
+            projectDir.toPath()
+                .resolve("extraOutput"));
+        writeString(new File(projectDir, "extraOutput/duplicate.txt"), "extra output");
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            sourceSets.main { output.dir("extraOutput") }
+            tasks.jar { duplicatesStrategy = DuplicatesStrategy.EXCLUDE }
+            tasks.shadowJar { duplicatesStrategy = DuplicatesStrategy.%s }
+            """.formatted(strategy));
+
+        if (strategy.equals("FAIL")) {
+            createRunner("shadowJar").buildAndFail();
+            return;
+        }
+        createRunner("shadowJar").build();
+        int copies = 0;
+        try (ZipInputStream zip = new ZipInputStream(Files.newInputStream(findJar("-dev.jar")))) {
+            for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                copies += entry.getName()
+                    .equals("duplicate.txt") ? 1 : 0;
+            }
+        }
+        assertEquals(2, copies);
     }
 
     @Test
