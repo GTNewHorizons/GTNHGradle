@@ -39,7 +39,8 @@ import java.util.regex.Pattern;
 public abstract class CheckWildcardImportsTask extends DefaultTask {
 
     private static final Pattern WILDCARD_IMPORT = Pattern.compile(
-        "\\bimport\\s+(?!static\\b)(\\p{javaJavaIdentifierPart}+(?:\\s*\\.\\s*\\p{javaJavaIdentifierPart}+)*)\\s*\\.\\s*\\*\\s*;");
+        // Not \b, which only counts ASCII as word characters since Java 19
+        "(?<!\\p{javaJavaIdentifierPart})import\\s+(?!static(?!\\p{javaJavaIdentifierPart}))(\\p{javaJavaIdentifierPart}+(?:\\s*\\.\\s*\\p{javaJavaIdentifierPart}+)*)\\s*\\.\\s*\\*\\s*;");
     private static final String SUPPRESSION_OFF = "CHECKSTYLE:OFF";
     private static final String SUPPRESSION_ON = "CHECKSTYLE:ON";
 
