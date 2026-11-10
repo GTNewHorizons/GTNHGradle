@@ -179,5 +179,15 @@ class CheckWildcardImportsTaskTest {
             import com.example.\u00fcber.*;
             """));
     }
+
+    @Test
+    void findsImportsOfPackagesStartingWithStatic() throws IOException {
+        assertEquals(List.of(":2: import static\u00fcber.*;", ":3: import statics.*;"), scan("""
+            package com.example;
+            import static\u00fcber.*;
+            import statics.*;
+            import static java.util.Map.*;
+            """));
+    }
     // spotless:on
 }
