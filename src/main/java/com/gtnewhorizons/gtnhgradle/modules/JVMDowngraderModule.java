@@ -9,6 +9,7 @@ import com.gtnewhorizons.gtnhgradle.PropertiesConfiguration;
 import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.lang3.StringUtils;
 import com.gtnewhorizons.gtnhgradle.UpdateableConstants;
 import com.gtnewhorizons.gtnhgradle.tasks.ArchiveFastPath;
+import com.gtnewhorizons.gtnhgradle.tasks.StripVersionedEntriesTask;
 import com.gtnewhorizons.gtnhgradle.tasks.ValidateLombokVersionTask;
 import com.gtnewhorizons.retrofuturagradle.mcp.ReobfuscatedJar;
 import com.gtnewhorizons.retrofuturagradle.minecraft.RunMinecraftTask;
@@ -31,7 +32,6 @@ import org.gradle.api.internal.file.archive.ZipEntryConstants;
 import org.gradle.api.plugins.JavaPlugin;
 import org.gradle.api.plugins.JavaPluginExtension;
 import org.gradle.api.provider.Provider;
-import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.SourceSet;
 import org.gradle.api.tasks.SourceSetContainer;
 import org.gradle.api.tasks.TaskContainer;
@@ -39,7 +39,6 @@ import org.gradle.api.tasks.TaskProvider;
 import org.gradle.api.tasks.bundling.AbstractArchiveTask;
 import org.gradle.api.tasks.bundling.ZipEntryCompression;
 import org.gradle.api.tasks.testing.Test;
-import org.gradle.process.CommandLineArgumentProvider;
 import org.gradle.jvm.tasks.Jar;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -78,6 +77,7 @@ public class JVMDowngraderModule implements GTNHModule {
 
     private static final String SHADOW_JAR_TASK = "shadowJar";
     private static final String DOWNGRADE_JAR_TASK = "downgradeJar";
+    private static final String TEST_JAR_TASK = "testDowngradedJar";
     private static final String SHADE_DOWNGRADED_API_TASK = "shadeDowngradedApi";
     private static final String REOBF_JAR_TASK = "reobfJar";
 
@@ -393,30 +393,6 @@ public class JVMDowngraderModule implements GTNHModule {
         }
     }
 
-    /**
-     * Turns multi-release off in the test JVM so tests load the downgraded classes from the jar. It applies to every
-     * jar on the test classpath, so it is only set when the tests read that jar.
-     */
-    private static class MultiReleaseFlag implements CommandLineArgumentProvider {
-
-        private final Provider<Boolean> testsUseDowngradedJar;
-
-        MultiReleaseFlag(Provider<Boolean> testsUseDowngradedJar) {
-            this.testsUseDowngradedJar = testsUseDowngradedJar;
-        }
-
-        /** @return Whether the tests read the downgraded jar */
-        @Input
-        public Provider<Boolean> getTestsUseDowngradedJar() {
-            return testsUseDowngradedJar;
-        }
-
-        @Override
-        public Iterable<String> asArguments() {
-            return testsUseDowngradedJar.get() ? List.of("-Djdk.util.jar.enableMultiRelease=false") : List.of();
-        }
-    }
-
     private void configureTestTask(Project project, GTNHGradlePlugin.GTNHExtension gtnh,
         DowngradeTasks downgradeTasks) {
         // Tests reuse the classes downgraded in the dev jar, unless shading relocated them or copy rules may omit some
@@ -431,7 +407,19 @@ public class JVMDowngraderModule implements GTNHModule {
         final Provider<Boolean> testsUseDowngradedJar = usesShadow ? ShadowModule.shadowsNothing(project)
             .zip(jarHasAllClasses, (shadowsNothing, hasAllClasses) -> shadowsNothing && hasAllClasses)
             : jarHasAllClasses;
-        final Provider<RegularFile> downgradedJar = downgradeJar.flatMap(DowngradeJar::getArchiveFile);
+        // Its multi-release copies would load instead, and turning multi-release off would affect dependencies too
+        final Provider<RegularFile> downgradedJar = project.getTasks()
+            .register(TEST_JAR_TASK, StripVersionedEntriesTask.class, t -> {
+                t.setDescription("Copies the downgraded jar without its multi-release classes, for the tests");
+                t.getInputJar()
+                    .set(downgradeJar.flatMap(DowngradeJar::getArchiveFile));
+                t.getOutputJar()
+                    .set(
+                        project.getLayout()
+                            .getBuildDirectory()
+                            .file("tmp/" + TEST_JAR_TASK + "/downgraded.jar"));
+            })
+            .flatMap(StripVersionedEntriesTask::getOutputJar);
         final List<TaskProvider<DowngradeFiles>> classesDowngrades = new ArrayList<>();
         classesDowngrades.add(downgradeTasks.main);
         if (downgradeTasks.mixin != null) {
@@ -443,8 +431,6 @@ public class JVMDowngraderModule implements GTNHModule {
             .configure(test -> {
                 test.dependsOn(downgradeTasks.test);
                 test.dependsOn(testsUseDowngradedJar.map(useJar -> useJar ? List.of() : classesDowngrades));
-                test.getJvmArgumentProviders()
-                    .add(new MultiReleaseFlag(testsUseDowngradedJar));
 
                 final FileCollection mainClassesDirs = downgradeTasks.mainSourceSet.getOutput()
                     .getClassesDirs();

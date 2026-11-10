@@ -20,6 +20,7 @@ import org.gradle.work.InputChanges;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,8 +38,8 @@ import java.util.regex.Pattern;
 @DisableCachingByDefault(because = "Only reads the start of the changed source files, cheaper than a cache lookup")
 public abstract class CheckWildcardImportsTask extends DefaultTask {
 
-    private static final Pattern WILDCARD_IMPORT = Pattern
-        .compile("\\bimport\\s+(?!static\\b)([\\w$]+(?:\\s*\\.\\s*[\\w$]+)*)\\s*\\.\\s*\\*\\s*;");
+    private static final Pattern WILDCARD_IMPORT = Pattern.compile(
+        "\\bimport\\s+(?!static\\b)(\\p{javaJavaIdentifierPart}+(?:\\s*\\.\\s*\\p{javaJavaIdentifierPart}+)*)\\s*\\.\\s*\\*\\s*;");
     private static final String SUPPRESSION_OFF = "CHECKSTYLE:OFF";
     private static final String SUPPRESSION_ON = "CHECKSTYLE:ON";
 
@@ -103,9 +104,13 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
      */
     static List<String> findWildcardImports(File file) throws IOException {
         final HeaderScanner scanner = new HeaderScanner(file);
-        // Never fails to decode, and the keywords and import names looked for are ASCII
-        try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.ISO_8859_1)) {
+        // Unlike Files.newBufferedReader, replaces malformed input instead of failing
+        try (BufferedReader reader = new BufferedReader(
+            new InputStreamReader(Files.newInputStream(file.toPath()), StandardCharsets.UTF_8))) {
             String line = reader.readLine();
+            if (line != null && line.startsWith("\uFEFF")) {
+                line = line.substring(1);
+            }
             while (line != null && scanner.scanLine(line)) {
                 line = reader.readLine();
             }

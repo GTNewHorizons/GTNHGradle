@@ -171,5 +171,13 @@ class CheckWildcardImportsTaskTest {
             import java.util.*;
             """));
     }
+
+    @Test
+    void findsImportsWithUnicodeNames() throws IOException {
+        assertEquals(List.of(":2: import com.example.\u00fcber.*;"), scan("""
+            \uFEFFpackage com.example;
+            import com.example.\u00fcber.*;
+            """));
+    }
     // spotless:on
 }
