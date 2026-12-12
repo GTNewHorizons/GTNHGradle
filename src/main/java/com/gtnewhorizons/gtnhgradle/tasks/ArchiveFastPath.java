@@ -24,24 +24,39 @@ public final class ArchiveFastPath {
     private ArchiveFastPath() {}
 
     /**
-     * Puts a shortcut in front of a task's own actions, which only run when it declines. Register it before the build
-     * scripts configure the task, so it runs between their doFirst and doLast actions.
+     * Puts a shortcut in front of a task's own actions, which only run when it declines. The doFirst and doLast actions
+     * of the build scripts always run, whether they were added before or after this call.
      *
      * @param task     The archive task
      * @param shortcut Writes the archive and returns true, or returns false to let the task package it as usual
      */
     public static void replacePackaging(Task task, Predicate<Task> shortcut) {
-        final List<Action<? super Task>> packaging = new ArrayList<>(task.getActions());
-        task.getActions()
-            .clear();
-        task.doFirst("Write the archive without packaging it, when that is equivalent", t -> {
+        final List<Action<? super Task>> packaging = new ArrayList<>();
+        final List<Action<? super Task>> others = new ArrayList<>();
+        int position = 0;
+        for (final Action<? super Task> action : task.getActions()) {
+            // Scripts can already have added doFirst and doLast actions, only the @TaskAction methods are replaced
+            if (action.getClass()
+                .getName()
+                .startsWith("org.gradle.api.internal.project.taskfactory.")) {
+                if (packaging.isEmpty()) {
+                    position = others.size();
+                }
+                packaging.add(action);
+            } else {
+                others.add(action);
+            }
+        }
+        final Action<Task> replacement = t -> {
             if (shortcut.test(t)) {
                 return;
             }
             for (final Action<? super Task> action : packaging) {
                 action.execute(t);
             }
-        });
+        };
+        others.add(position, replacement);
+        task.setActions(others);
     }
 
     /**

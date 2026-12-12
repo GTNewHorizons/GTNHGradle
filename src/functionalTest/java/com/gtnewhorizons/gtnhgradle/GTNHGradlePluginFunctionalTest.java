@@ -432,6 +432,30 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = { "shadowJar", "downgradeJar", "downgradeApiJar" })
+    void archiveFastPaths_preserveAddonScriptCallbacks(String task) throws IOException {
+        if (task.equals("shadowJar")) {
+            setupProject(SHADOW_PROPERTIES_FILE);
+            writeResource("{}");
+        } else {
+            setupArchiveProject();
+        }
+        writeString(new File(projectDir, "addon.gradle"), """
+            tasks.withType(Jar).configureEach {
+                doFirst { println "before " + it.name }
+                doLast { println "after " + it.name }
+            }
+            """);
+        final String output = createRunner(task, "--info").build()
+            .getOutput();
+        final String fastLog = task.equals("shadowJar") ? "Nothing to shadow" : "Downgrading directly into";
+        assertTrue(output.contains(fastLog), output);
+        final int before = output.indexOf("before " + task + System.lineSeparator());
+        final int after = output.indexOf("after " + task + System.lineSeparator());
+        assertTrue(before >= 0 && before < output.indexOf(fastLog) && output.indexOf(fastLog) < after, output);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = { "downgradeJar", "downgradeApiJar" })
     void downgradedArchives_areReproducible(String task) throws IOException {
         setupArchiveProject();
