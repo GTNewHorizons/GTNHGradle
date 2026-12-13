@@ -45,6 +45,12 @@ Bulk of the testing is done in `functionalTest` which uses [Gradle TestKit](http
 4. Check the updated files for any obvious mistakes
 5. Commit
 
+## Using `mcmod.info` in build scripts
+
+The `processMcmodInfo` task expands the main resources' `mcmod.info` into a folder of its own, so that a new version doesn't make `processResources` copy every resource again.
+If your build script needs the expanded file, get it from `sourceSets.main.output` instead of `processResources`.
+Filters, excludes and other settings you add to `processResources` still work: it then handles `mcmod.info` itself.
+
 ## Disabling modules
 
 GTNHGradle uses some hidden [properties](src/main/java/com/gtnewhorizons/gtnhgradle/PropertiesConfiguration.java) to disable full modules of the plugin.
@@ -54,7 +60,7 @@ Not every combination of toggles is supported, but here are a couple useful ones
 # Disable git-based version detection, make sure to set project.version to a sensible value yourself
 gtnh.modules.gitVersion = false
 
-# Disable all GTNH code style checks (like Spotless autoformatting, CheckStyle rules, and any future additions)
+# Disable all GTNH code style checks (like Spotless autoformatting, the wildcard import check, and any future additions)
 gtnh.modules.codeStyle = false
 
 # Disables lwjgl3ify-based utilities for working with and running with modern Java versions
