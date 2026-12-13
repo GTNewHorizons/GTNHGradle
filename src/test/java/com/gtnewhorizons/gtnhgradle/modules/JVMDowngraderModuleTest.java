@@ -3,8 +3,10 @@ package com.gtnewhorizons.gtnhgradle.modules;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
@@ -22,6 +24,7 @@ import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -29,7 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Tests for the jar repacking of {@link JVMDowngraderModule} */
+/** Tests for the jar handling of {@link JVMDowngraderModule} */
 class JVMDowngraderModuleTest {
 
     @TempDir
@@ -134,12 +137,38 @@ class JVMDowngraderModuleTest {
                 }
             }
         }
+        try (
+            var after = new com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipFile(
+                target)) {
+            Collections.list(after.getEntries())
+                .forEach(
+                    entry -> assertEquals(
+                        entry.isDirectory() ? 0040755 : 0100644,
+                        entry.getUnixMode(),
+                        entry.getName() + " mode, like in the jars Gradle writes"));
+        }
 
         assertTrue(
             Files.size(target) < Files.size(source),
             "dropping the extra fields should make the jar smaller, was " + Files.size(source)
                 + " now "
                 + Files.size(target));
+    }
+
+    @Test
+    void classpathKeepsItsOrder() throws IOException {
+        // Enough files for a hash order to differ
+        final List<File> classpath = IntStream.range(0, 50)
+            .mapToObj(i -> new File(dir.toFile(), "lib" + i + ".jar"))
+            .toList();
+
+        final List<URL> urls = new ArrayList<>();
+        for (final File file : classpath) {
+            urls.add(
+                file.toURI()
+                    .toURL());
+        }
+        assertEquals(urls, List.copyOf(JVMDowngraderModule.toUrls(classpath)));
     }
 
     @Test

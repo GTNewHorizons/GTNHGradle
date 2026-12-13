@@ -6,6 +6,7 @@ import com.gtnewhorizons.gtnhgradle.GTNHModule;
 import com.gtnewhorizons.gtnhgradle.ModernJavaSyntaxMode;
 import com.gtnewhorizons.gtnhgradle.PropertiesConfiguration;
 import com.gtnewhorizons.gtnhgradle.UpdateableConstants;
+import com.gtnewhorizons.gtnhgradle.tasks.ArchiveFastPath;
 import com.gtnewhorizons.retrofuturagradle.MinecraftExtension;
 import com.gtnewhorizons.retrofuturagradle.ObfuscationAttribute;
 import com.gtnewhorizons.retrofuturagradle.mcp.InjectTagsTask;
@@ -27,6 +28,9 @@ import org.gradle.api.artifacts.ModuleVersionSelector;
 import org.gradle.api.artifacts.dsl.DependencyHandler;
 import org.gradle.api.artifacts.dsl.RepositoryHandler;
 import org.gradle.api.file.Directory;
+import org.gradle.api.file.FileTree;
+import org.gradle.api.internal.file.copy.CopySpecInternal;
+import org.gradle.api.internal.file.copy.CopySpecResolver;
 import org.gradle.api.java.archives.Manifest;
 import org.gradle.api.plugins.BasePluginExtension;
 import org.gradle.api.plugins.ExtraPropertiesExtension;
@@ -50,16 +54,19 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.kotlin.gradle.dsl.KotlinBaseExtension;
 
 import javax.inject.Inject;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Callable;
 
 /** Configures the Java/Scala/Kotlin toolchain settings */
 public abstract class ToolchainModule implements GTNHModule {
 
     private static final String MCMOD_INFO = "mcmod.info";
+    private static final String SPOTLESS_SCRIPT = "spotless.gradle";
 
     /** @return Gradle-provided */
     @Inject
@@ -405,30 +412,60 @@ public abstract class ToolchainModule implements GTNHModule {
             props.put("modVersion", modVersion);
         }
 
-        // In its own task, as the version would make processResources copy every resource again on each commit
+        // In its own task, as the version would make processResources copy every resource again on each commit. Unless
+        // build scripts change processResources, as their rules may be about this file or use the version too.
         final SourceSet mainSourceSet = java.getSourceSets()
             .getByName(SourceSet.MAIN_SOURCE_SET_NAME);
+        final FileTree mcmodInfo = mainSourceSet.getResources()
+            .matching(files -> files.include(MCMOD_INFO));
         final Provider<Directory> mcmodInfoDir = project.getLayout()
             .getBuildDirectory()
             .dir("generated/resources/mcmodInfo");
+        final TaskProvider<ProcessResources> processResources = tasks.named("processResources", ProcessResources.class);
+        final Provider<Boolean> separateMcmodInfo = project.provider(() -> !hasCustomRules(processResources.get()));
         final TaskProvider<Copy> processMcmodInfo = tasks.register("processMcmodInfo", Copy.class, t -> {
             t.setDescription("Expands the mod properties in mcmod.info");
-            t.from(mainSourceSet.getResources(), cs -> cs.include(MCMOD_INFO));
+            t.from((Callable<Object>) () -> separateMcmodInfo.get() ? mcmodInfo : List.of());
             t.into(mcmodInfoDir);
+            // These may write to the resource folders
+            t.dependsOn(
+                (Callable<Object>) () -> processResources.get()
+                    .getDependsOn());
         });
         mainSourceSet.getOutput()
             .dir(ImmutableMap.of("builtBy", processMcmodInfo), mcmodInfoDir);
-        tasks.named("processResources", ProcessResources.class)
-            .configure(t -> {
-                t.exclude("spotless.gradle");
-                t.exclude(MCMOD_INFO);
-            });
+        processResources.configure(t -> { t.exclude(SPOTLESS_SCRIPT); });
         project.afterEvaluate(p -> {
             processMcmodInfo.configure(t -> {
                 final Map<String, String> expandedProperties = getMcmodInfoProperties().get();
                 t.getInputs()
                     .properties(expandedProperties);
                 t.filesMatching(MCMOD_INFO, fcd -> { fcd.expand(expandedProperties); });
+            });
+            processResources.configure(t -> {
+                final Map<String, String> expandedProperties = getMcmodInfoProperties().get();
+                // Without one in the main resources, it may come from another source that build scripts added
+                t.getInputs()
+                    .property(
+                        "mcmodInfoProperties",
+                        separateMcmodInfo.zip(
+                            mcmodInfo.getElements(),
+                            (separate, files) -> separate && !files.isEmpty() ? Map.<String, String>of()
+                                : expandedProperties));
+                // Unlike filesMatching, this doesn't count as a custom action
+                for (final CopySpecInternal spec : t.getRootSpec()
+                    .getChildren()) {
+                    spec.appendCachingSafeCopyAction(fcd -> {
+                        if (!MCMOD_INFO.equals(fcd.getSourcePath())) {
+                            return;
+                        }
+                        if (separateMcmodInfo.get() && mcmodInfo.contains(fcd.getFile())) {
+                            fcd.exclude();
+                        } else {
+                            fcd.expand(expandedProperties);
+                        }
+                    });
+                }
             });
         });
         // Configure the output manifest
@@ -507,6 +544,37 @@ public abstract class ToolchainModule implements GTNHModule {
             tasks.named(serverTaskName, RunMinecraftTask.class)
                 .configure(t -> t.setWorkingDir(gtnh.configuration.runServerDirectory));
         }
+    }
+
+    /**
+     * Only looks at the settings, not the files: those may not exist yet.
+     *
+     * @return Whether build scripts changed how processResources copies the main resources
+     */
+    private static boolean hasCustomRules(ProcessResources task) {
+        final CopySpecInternal rootSpec = task.getRootSpec();
+        if (ArchiveFastPath.canBeSkipped(task) || task.getActions()
+            .size() > 1 || rootSpec.hasCustomActions()) {
+            return true;
+        }
+        for (final CopySpecInternal mainSpec : rootSpec.getChildren()) {
+            final CopySpecResolver rules = mainSpec.buildResolverRelativeToParent(rootSpec.buildRootResolver());
+            if (!rules.getAllIncludes()
+                .isEmpty()
+                || !List.of(SPOTLESS_SCRIPT)
+                    .equals(rules.getAllExcludes())
+                || !rules.getAllIncludeSpecs()
+                    .isEmpty()
+                || !rules.getAllExcludeSpecs()
+                    .isEmpty()
+                || !rules.isDefaultDuplicateStrategy()
+                || !Charset.defaultCharset()
+                    .name()
+                    .equals(rules.getFilteringCharset())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

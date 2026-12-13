@@ -9,10 +9,11 @@ import com.gtnewhorizons.gtnhgradle.PropertiesConfiguration;
 import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.lang3.StringUtils;
 import com.gtnewhorizons.gtnhgradle.UpdateableConstants;
 import com.gtnewhorizons.gtnhgradle.tasks.ArchiveFastPath;
-import com.gtnewhorizons.gtnhgradle.tasks.StripVersionedEntriesTask;
+import com.gtnewhorizons.gtnhgradle.tasks.BaseClassesJarTask;
 import com.gtnewhorizons.gtnhgradle.tasks.ValidateLombokVersionTask;
 import com.gtnewhorizons.retrofuturagradle.mcp.ReobfuscatedJar;
 import com.gtnewhorizons.retrofuturagradle.minecraft.RunMinecraftTask;
+import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.UnixStat;
 import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipExtraField;
@@ -27,10 +28,12 @@ import org.gradle.api.artifacts.dsl.DependencyHandler;
 import org.gradle.api.artifacts.repositories.MavenRepositoryContentDescriptor;
 import org.gradle.api.attributes.java.TargetJvmVersion;
 import org.gradle.api.file.FileCollection;
+import org.gradle.api.file.FilePermissions;
 import org.gradle.api.file.RegularFile;
 import org.gradle.api.internal.file.archive.ZipEntryConstants;
 import org.gradle.api.plugins.JavaPlugin;
 import org.gradle.api.plugins.JavaPluginExtension;
+import org.gradle.api.provider.Property;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.SourceSet;
 import org.gradle.api.tasks.SourceSetContainer;
@@ -56,12 +59,14 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.file.FileSystem;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -395,55 +400,61 @@ public class JVMDowngraderModule implements GTNHModule {
 
     private void configureTestTask(Project project, GTNHGradlePlugin.GTNHExtension gtnh,
         DowngradeTasks downgradeTasks) {
-        // Tests reuse the classes downgraded in the dev jar, unless shading relocated them or copy rules may omit some
+        // Tests reuse the classes downgraded in the dev jar, unless shading relocated them, the jar may lack some or
+        // building it needs the tests
         final boolean usesShadow = gtnh.configuration.usesShadowedDependencies;
-        final TaskProvider<Jar> inputJar = project.getTasks()
+        final TaskContainer tasks = project.getTasks();
+        final TaskProvider<Jar> inputJar = tasks
             .named(usesShadow ? SHADOW_JAR_TASK : JavaPlugin.JAR_TASK_NAME, Jar.class);
-        final TaskProvider<DowngradeJar> downgradeJar = project.getTasks()
-            .named(DOWNGRADE_JAR_TASK, DowngradeJar.class);
-        final Provider<Boolean> jarHasAllClasses = project.provider(
-            () -> !ArchiveFastPath.filtersEntries(inputJar.get(), ShadowModule.DEFAULT_EXCLUDES)
-                && !ArchiveFastPath.filtersEntries(downgradeJar.get(), Set.of()));
-        final Provider<Boolean> testsUseDowngradedJar = usesShadow ? ShadowModule.shadowsNothing(project)
-            .zip(jarHasAllClasses, (shadowsNothing, hasAllClasses) -> shadowsNothing && hasAllClasses)
-            : jarHasAllClasses;
+        final TaskProvider<DowngradeJar> downgradeJar = tasks.named(DOWNGRADE_JAR_TASK, DowngradeJar.class);
+        final Provider<Boolean> shadowsNothing = usesShadow ? ShadowModule.shadowsNothing(project)
+            : project.provider(() -> true);
+        final Property<Boolean> testsUseDowngradedJar = project.getObjects()
+            .property(Boolean.class);
+        testsUseDowngradedJar.set(
+            project.provider(
+                () -> shadowsNothing.get()
+                    && ArchiveFastPath.packsEverything(inputJar.get(), ShadowModule.DEFAULT_EXCLUDES)
+                    && ArchiveFastPath.packsEverything(downgradeJar.get(), Set.of())
+                    && !ArchiveFastPath.runsAfter(downgradeJar.get(), tasks.getByName(JavaPlugin.TEST_TASK_NAME))));
+        // Decided with the task graph, running tasks can't read task dependencies
+        testsUseDowngradedJar.finalizeValueOnRead();
+        final FileCollection mainClassesDirs = downgradeTasks.mainSourceSet.getOutput()
+            .getClassesDirs();
+        final FileCollection packedClassesDirs = downgradeTasks.mixinSourceSet == null ? mainClassesDirs
+            : mainClassesDirs.plus(
+                downgradeTasks.mixinSourceSet.getOutput()
+                    .getClassesDirs());
         // Its multi-release copies would load instead, and turning multi-release off would affect dependencies too
-        final Provider<RegularFile> downgradedJar = project.getTasks()
-            .register(TEST_JAR_TASK, StripVersionedEntriesTask.class, t -> {
-                t.setDescription("Copies the downgraded jar without its multi-release classes, for the tests");
-                t.getInputJar()
-                    .set(downgradeJar.flatMap(DowngradeJar::getArchiveFile));
-                t.getOutputJar()
-                    .set(
-                        project.getLayout()
-                            .getBuildDirectory()
-                            .file("tmp/" + TEST_JAR_TASK + "/downgraded.jar"));
-            })
-            .flatMap(StripVersionedEntriesTask::getOutputJar);
+        final Provider<RegularFile> downgradedJar = tasks.register(TEST_JAR_TASK, BaseClassesJarTask.class, t -> {
+            t.setDescription("Copies the base classes of the downgraded jar, for the tests");
+            t.getInputJar()
+                .set(downgradeJar.flatMap(DowngradeJar::getArchiveFile));
+            t.getCompiledResources()
+                .from(
+                    packedClassesDirs.getAsFileTree()
+                        .matching(files -> files.exclude("**/*.class")));
+            t.getOutputJar()
+                .set(
+                    project.getLayout()
+                        .getBuildDirectory()
+                        .file("tmp/" + TEST_JAR_TASK + "/downgraded.jar"));
+        })
+            .flatMap(BaseClassesJarTask::getOutputJar);
         final List<TaskProvider<DowngradeFiles>> classesDowngrades = new ArrayList<>();
         classesDowngrades.add(downgradeTasks.main);
         if (downgradeTasks.mixin != null) {
             classesDowngrades.add(downgradeTasks.mixin);
         }
 
-        project.getTasks()
-            .named(JavaPlugin.TEST_TASK_NAME, Test.class)
+        tasks.named(JavaPlugin.TEST_TASK_NAME, Test.class)
             .configure(test -> {
                 test.dependsOn(downgradeTasks.test);
                 test.dependsOn(testsUseDowngradedJar.map(useJar -> useJar ? List.of() : classesDowngrades));
 
-                final FileCollection mainClassesDirs = downgradeTasks.mainSourceSet.getOutput()
-                    .getClassesDirs();
-                final FileCollection testClassesDirs = downgradeTasks.testSourceSet.getOutput()
-                    .getClassesDirs();
-                FileCollection excludedDirs = mainClassesDirs.plus(testClassesDirs);
-                if (downgradeTasks.mixinSourceSet != null) {
-                    excludedDirs = excludedDirs.plus(
-                        downgradeTasks.mixinSourceSet.getOutput()
-                            .getClassesDirs());
-                }
-
-                final FileCollection finalExcludedDirs = excludedDirs;
+                final FileCollection excludedDirs = packedClassesDirs.plus(
+                    downgradeTasks.testSourceSet.getOutput()
+                        .getClassesDirs());
                 final FileCollection testOutput = project
                     .files(downgradeTasks.test.map(DowngradeFiles::getOutputCollection));
                 final FileCollection mainOutput = project.files(
@@ -457,7 +468,7 @@ public class JVMDowngraderModule implements GTNHModule {
                     testOutput.plus(mainOutput)
                         .plus(
                             test.getClasspath()
-                                .minus(finalExcludedDirs)));
+                                .minus(excludedDirs)));
             });
     }
 
@@ -667,20 +678,15 @@ public class JVMDowngraderModule implements GTNHModule {
                         "Downgrading directly into {}",
                         downgradeJar.getArchiveFile()
                             .get());
-                final Set<URL> classpath = new HashSet<>();
-                for (final File file : downgradeJar.getClasspath()
-                    .getFiles()) {
-                    classpath.add(
-                        file.toURI()
-                            .toURL());
-                }
                 writeDowngradedJar(
                     ToFlagsKt.toFlags(downgradeJar),
                     downgradeJar.getInputFile()
                         .get()
                         .getAsFile()
                         .toPath(),
-                    classpath,
+                    toUrls(
+                        downgradeJar.getClasspath()
+                            .getFiles()),
                     downgradeJar.getArchiveFile()
                         .get()
                         .getAsFile()
@@ -696,9 +702,22 @@ public class JVMDowngraderModule implements GTNHModule {
         });
     }
 
+    /** Keeps the order, as the first copy of a dependency's class decides which stubs its callers get */
+    static Set<URL> toUrls(Collection<File> classpath) throws MalformedURLException {
+        final Set<URL> urls = new LinkedHashSet<>();
+        for (final File file : classpath) {
+            urls.add(
+                file.toURI()
+                    .toURL());
+        }
+        return urls;
+    }
+
     private static boolean hasArchiveCustomizations(DowngradeJar task, Set<String> defaultCopyActions) {
-        // Entries keep the compression they already have
-        if (task.getEntryCompression() != ZipEntryCompression.DEFLATED) {
+        // Entries keep the compression they already have, and get Gradle's default timestamp and permissions
+        if (task.getEntryCompression() != ZipEntryCompression.DEFLATED || ArchiveFastPath.entryTimestamp(task) != null
+            || !hasPermissions(task.getFilePermissions(), UnixStat.DEFAULT_FILE_PERM)
+            || !hasPermissions(task.getDirPermissions(), UnixStat.DEFAULT_DIR_PERM)) {
             return true;
         }
         final org.gradle.api.java.archives.Manifest manifest = task.getManifest()
@@ -745,6 +764,11 @@ public class JVMDowngraderModule implements GTNHModule {
                     });
             });
         return customized[0];
+    }
+
+    private static boolean hasPermissions(Provider<? extends FilePermissions> permissions, int unixMode) {
+        return permissions.isPresent() && permissions.get()
+            .toUnixNumeric() == unixMode;
     }
 
     private static void writeDowngradedJar(Flags flags, Path input, Set<URL> classpath, Path output, Path tempDir,
@@ -800,6 +824,10 @@ public class JVMDowngraderModule implements GTNHModule {
                     copy.setTime(ZipEntryConstants.CONSTANT_TIME_FOR_ZIP_ENTRIES);
                 }
                 copy.setExtraFields(new ZipExtraField[0]);
+                // The zip file system writes none
+                copy.setUnixMode(
+                    entry.isDirectory() ? UnixStat.DIR_FLAG | UnixStat.DEFAULT_DIR_PERM
+                        : UnixStat.FILE_FLAG | UnixStat.DEFAULT_FILE_PERM);
                 if (entry.isDirectory()) {
                     out.putArchiveEntry(copy);
                     out.closeArchiveEntry();

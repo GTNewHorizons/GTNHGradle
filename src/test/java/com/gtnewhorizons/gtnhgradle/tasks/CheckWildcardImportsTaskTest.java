@@ -173,6 +173,33 @@ class CheckWildcardImportsTaskTest {
     }
 
     @Test
+    void ignoresCommentsAndQuotesInsideLiterals() throws IOException {
+        assertEquals(List.of(":6: import java.util.*;"), scan("""
+            @Link("https://example.com/a?b=(c)")
+            @Pattern(value = "/*", escaped = "\\"//\\\\", quote = '"', open = '(')
+            @Other("/* CHECKSTYLE:OFF */ import java.nio.*;") /* ' " */
+            package com.example; // it's a comment
+
+            import java.util.*;
+            """));
+    }
+
+    @Test
+    void ignoresTextBlocks() throws IOException {
+        assertEquals(List.of(":8: import java.util.*;", ":9: import java.io.*;"), scan("""
+            @Doc(\"""
+                See http://example.com) /*
+                import java.nio.*;
+                " CHECKSTYLE:OFF
+                \""")
+            @Doc(\"""
+                \""") package com.example;
+            import java.util.*;
+            import java.io.*;
+            """));
+    }
+
+    @Test
     void findsImportsWithUnicodeNames() throws IOException {
         assertEquals(List.of(":2: import com.example.\u00fcber.*;"), scan("""
             \uFEFFpackage com.example;

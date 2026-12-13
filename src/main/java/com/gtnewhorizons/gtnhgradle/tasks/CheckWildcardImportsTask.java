@@ -16,6 +16,7 @@ import org.gradle.work.ChangeType;
 import org.gradle.work.DisableCachingByDefault;
 import org.gradle.work.FileChange;
 import org.gradle.work.InputChanges;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -41,6 +42,10 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
     private static final Pattern WILDCARD_IMPORT = Pattern.compile(
         // Not \b, which only counts ASCII as word characters since Java 19
         "(?<!\\p{javaJavaIdentifierPart})import\\s+(?!static(?!\\p{javaJavaIdentifierPart}))(\\p{javaJavaIdentifierPart}+(?:\\s*\\.\\s*\\p{javaJavaIdentifierPart}+)*)\\s*\\.\\s*\\*\\s*;");
+    private static final String TEXT_BLOCK = "\"\"\"";
+    /** What isn't code: the start of a comment or text block, or a whole string or character */
+    private static final Pattern COMMENT_OR_LITERAL = Pattern.compile(
+        "//|/\\*|" + TEXT_BLOCK + "|\"[^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+\"?|'[^'\\\\]*+(?:\\\\.[^'\\\\]*+)*+'?");
     private static final String SUPPRESSION_OFF = "CHECKSTYLE:OFF";
     private static final String SUPPRESSION_ON = "CHECKSTYLE:ON";
 
@@ -124,7 +129,8 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
         private final File file;
         private final List<String> found = new ArrayList<>();
         private final StringBuilder statement = new StringBuilder();
-        private boolean inBlockComment;
+        /** The end of the block comment or text block being read */
+        private @Nullable String blockEnd;
         private boolean suppressed;
         private boolean seenPackageOrImport;
         private int annotationParens;
@@ -138,36 +144,38 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
         /** @return false once the header is over */
         private boolean scanLine(String line) {
             lineNumber++;
+            final Matcher skipped = COMMENT_OR_LITERAL.matcher(line);
             int i = 0;
-            while (i < line.length()) {
-                if (inBlockComment) {
-                    final int end = line.indexOf("*/", i);
-                    readComment(line.substring(i, end < 0 ? line.length() : end));
+            while (true) {
+                if (blockEnd != null) {
+                    final int end = line.indexOf(blockEnd, i);
+                    if (!blockEnd.equals(TEXT_BLOCK)) {
+                        readComment(line.substring(i, end < 0 ? line.length() : end));
+                    }
                     if (end < 0) {
                         return true;
                     }
-                    inBlockComment = false;
-                    i = end + 2;
-                    continue;
+                    i = end + blockEnd.length();
+                    blockEnd = null;
                 }
-                final int lineComment = line.indexOf("//", i);
-                final int blockComment = line.indexOf("/*", i);
-                final boolean lineCommentFirst = lineComment >= 0 && (blockComment < 0 || lineComment < blockComment);
-                final int codeEnd = lineCommentFirst ? lineComment : blockComment < 0 ? line.length() : blockComment;
-                if (!scanCode(line.substring(i, codeEnd))) {
+                final boolean hasNext = skipped.find(i);
+                if (!scanCode(line.substring(i, hasNext ? skipped.start() : line.length()))) {
                     return false;
                 }
-                if (lineCommentFirst) {
-                    readComment(line.substring(lineComment));
+                if (!hasNext) {
                     return true;
                 }
-                if (blockComment < 0) {
+                i = skipped.end();
+                final String token = skipped.group();
+                if (token.equals("//")) {
+                    readComment(line.substring(i));
                     return true;
+                } else if (token.equals("/*")) {
+                    blockEnd = "*/";
+                } else if (token.equals(TEXT_BLOCK)) {
+                    blockEnd = TEXT_BLOCK;
                 }
-                inBlockComment = true;
-                i = blockComment + 2;
             }
-            return true;
         }
 
         /** Like Checkstyle's SuppressionCommentFilter, a suppression comment applies from its position onwards */
@@ -236,18 +244,9 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
                     return rest;
                 }
             }
-            char quote = 0;
             for (int i = 0; i < rest.length(); i++) {
                 final char c = rest.charAt(i);
-                if (quote != 0) {
-                    if (c == '\\') {
-                        i++;
-                    } else if (c == quote) {
-                        quote = 0;
-                    }
-                } else if (c == '"' || c == '\'') {
-                    quote = c;
-                } else if (c == '(') {
+                if (c == '(') {
                     annotationParens++;
                 } else if (c == ')' && --annotationParens == 0) {
                     return rest.substring(i + 1)
