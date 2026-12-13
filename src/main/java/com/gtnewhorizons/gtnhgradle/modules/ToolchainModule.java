@@ -28,6 +28,7 @@ import org.gradle.api.artifacts.ModuleVersionSelector;
 import org.gradle.api.artifacts.dsl.DependencyHandler;
 import org.gradle.api.artifacts.dsl.RepositoryHandler;
 import org.gradle.api.file.Directory;
+import org.gradle.api.file.DuplicatesStrategy;
 import org.gradle.api.file.FileTree;
 import org.gradle.api.internal.file.copy.CopySpecInternal;
 import org.gradle.api.internal.file.copy.CopySpecResolver;
@@ -509,8 +510,12 @@ public abstract class ToolchainModule implements GTNHModule {
             .getSourceSets();
         final TaskProvider<Jar> apiJar = tasks.register("apiJar", Jar.class, t -> {
             final SourceSet main = sourceSets.getByName("main");
-            t.from(main.getAllSource(), cs -> { cs.include(modGroupPath + "/" + apiPackagePath + "/**"); });
             t.from(main.getOutput(), cs -> { cs.include(modGroupPath + "/" + apiPackagePath + "/**"); });
+            t.from(main.getAllSource(), cs -> {
+                cs.include(modGroupPath + "/" + apiPackagePath + "/**");
+                // The output already has the processed resources
+                cs.setDuplicatesStrategy(DuplicatesStrategy.EXCLUDE);
+            });
             t.from(
                 main.getResources()
                     .getSrcDirs(),
