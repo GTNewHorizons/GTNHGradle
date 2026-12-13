@@ -268,8 +268,13 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @CsvSource({ "false,jar", "false,downgradeJar", "true,shadowJar" })
-    void jvmDowngraderModeWithExcludedFiles_testsUseDowngradedClasses(boolean shadow, String task) throws IOException {
+    @CsvSource({ "false,jar,exclude(\"com/myname/mymodid/Internal*\")",
+        "false,downgradeJar,exclude(\"com/myname/mymodid/Internal*\")",
+        "true,shadowJar,exclude(\"com/myname/mymodid/Internal*\")", "false,jar,into(\"nested\")",
+        "false,downgradeJar,enabled = false", "false,downgradeJar,dependsOn(\"test\")",
+        "true,shadowJar,mustRunAfter(\"test\")" })
+    void jvmDowngraderModeWithCustomJars_testsUseDowngradedClasses(boolean shadow, String task, String rule)
+        throws IOException {
         setupProject("""
             modName = MyMod
             modId = mymodid
@@ -282,12 +287,14 @@ class GTNHGradlePluginFunctionalTest {
             SIMPLE_BUILD_FILE + PRINT_TEST_JVM_ARGS
                 + "\ntasks.named<org.gradle.jvm.tasks.Jar>(\""
                 + task
-                + "\") { exclude(\"com/myname/mymodid/Internal*\") }\n");
+                + "\") { "
+                + rule
+                + " }\n");
 
-        final String output = createRunner("test", "--dry-run").build()
+        final String output = createRunner("test", task, "--dry-run").build()
             .getOutput();
 
-        // Tests can use a class that is left out of the jar
+        // Tests can use a class that is left out of the jar, or run before it is built
         assertTrue(output.contains(":downgradeMainClasses SKIPPED"), "test should not rely on the jar's contents");
         assertFalse(
             createRunner("printTestJvmArgs").build()
@@ -305,7 +312,7 @@ class GTNHGradlePluginFunctionalTest {
 
     @ParameterizedTest
     @CsvSource({ "downgradeJar,manifest", "downgradeJar,from", "downgradeJar,exclude", "downgradeApiJar,from",
-        "downgradeJar,storedCompression" })
+        "downgradeJar,storedCompression", "downgradeJar,permissions" })
     void downgradedArchives_keepCustomizations(String task, String rule) throws IOException {
         setupArchiveProject();
         final String configuration = switch (rule) {
@@ -313,6 +320,7 @@ class GTNHGradlePluginFunctionalTest {
             case "from" -> "from(\"extra.txt\")";
             case "exclude" -> "exclude(\"pack.mcmeta\")";
             case "storedCompression" -> "entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED";
+            case "permissions" -> "filePermissions { unix(\"600\") }";
             default -> throw new AssertionError(rule);
         };
         writeString(
@@ -346,6 +354,7 @@ class GTNHGradlePluginFunctionalTest {
                     java.util.zip.ZipEntry.STORED,
                     jar.getEntry("pack.mcmeta")
                         .getMethod());
+                case "permissions" -> assertEquals(0600, readPermissions(findJar(suffix), "pack.mcmeta"));
             }
             if (task.equals("downgradeApiJar")) {
                 assertTrue(jar.getEntry("LICENSE") != null, "API resources should pass through the downgrade");
@@ -721,19 +730,91 @@ class GTNHGradlePluginFunctionalTest {
                 .getOutcome());
     }
 
+    private static final String MCMOD_INFO = """
+        {"modid": "${modId}", "version": "${modVersion}", "url": "placeholder"}
+        """;
+
     @Test
     void mcmodInfo_isExpandedOutsideProcessResources() throws IOException {
         setupProject(SIMPLE_PROPERTIES_FILE);
-        final File resources = new File(projectDir, "src/main/resources");
-        Files.createDirectories(resources.toPath());
-        writeString(new File(resources, "mcmod.info"), "{\"modid\": \"${modId}\", \"version\": \"${modVersion}\"}");
+        final File source = new File(projectDir, "src/main/resources/mcmod.info");
+        writeResource("{}");
+        writeString(new File(projectDir, "template.info"), MCMOD_INFO);
+        // The new task has to wait for what processResources waits for
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            val generateInfo = tasks.register<Copy>("generateInfo") {
+                from("template.info") { rename { "mcmod.info" } }
+                into("src/main/resources")
+            }
+            tasks.processResources { dependsOn(generateInfo) }
+            """);
 
-        createRunner("processMcmodInfo").build();
+        createRunner("processMcmodInfo", "processResources").build();
+        assertTrue(source.isFile());
+        final File expanded = new File(projectDir, "build/generated/resources/mcmodInfo/mcmod.info");
+        assertEquals(
+            "{\"modid\": \"mymodid\", \"version\": \"1.0.0\", \"url\": \"placeholder\"}",
+            Files.readString(expanded.toPath())
+                .trim());
 
-        final String expanded = Files
-            .readString(new File(projectDir, "build/generated/resources/mcmodInfo/mcmod.info").toPath());
-        assertTrue(expanded.contains("\"modid\": \"mymodid\""), "modId should be expanded: " + expanded);
-        assertTrue(expanded.contains("\"version\": \"1.0.0\""), "modVersion should be expanded: " + expanded);
+        final BuildResult newVersion = createRunner("processMcmodInfo", "processResources")
+            .withEnvironment(ImmutableMap.of("VERSION", "1.0.1"))
+            .build();
+        assertTrue(
+            Files.readString(expanded.toPath())
+                .contains("1.0.1"));
+        assertEquals(
+            TaskOutcome.UP_TO_DATE,
+            newVersion.task(":processResources")
+                .getOutcome(),
+            "a new version should not copy every resource again");
+        assertFalse(new File(projectDir, "build/resources/main/mcmod.info").exists());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "filter", "exclude", "from", "otherFile" })
+    void mcmodInfo_followsTheRulesOfProcessResources(String rule) throws IOException {
+        setupProject(SIMPLE_PROPERTIES_FILE);
+        writeResource("version @VERSION@");
+        final File directory = new File(projectDir, rule.equals("from") ? "meta" : "src/main/resources");
+        Files.createDirectories(directory.toPath());
+        writeString(new File(directory, "mcmod.info"), MCMOD_INFO);
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            val modVersion = version.toString()
+            tasks.processResources {
+                %s
+            }
+            """.formatted(switch (rule) {
+            case "filter" -> "filesMatching(\"mcmod.info\") { filter { it.replace(\"placeholder\", \"filtered\") } }";
+            case "exclude" -> "exclude(\"mcmod.info\")";
+            case "from" -> "from(\"meta\")";
+            // Doesn't declare the version as an input
+            case "otherFile" -> "filesMatching(\"pack.mcmeta\") { filter { it.replace(\"@VERSION@\", modVersion) } }";
+            default -> throw new AssertionError(rule);
+        }));
+
+        for (final String version : List.of("1.0.0", "1.0.1")) {
+            createRunner("processResources", "processMcmodInfo").withEnvironment(ImmutableMap.of("VERSION", version))
+                .build();
+
+            assertFalse(new File(projectDir, "build/generated/resources/mcmodInfo/mcmod.info").exists());
+            final File processed = new File(projectDir, "build/resources/main/mcmod.info");
+            if (rule.equals("exclude")) {
+                assertFalse(processed.exists());
+                continue;
+            }
+            assertEquals(
+                "{\"modid\": \"mymodid\", \"version\": \"%s\", \"url\": \"%s\"}"
+                    .formatted(version, rule.equals("filter") ? "filtered" : "placeholder"),
+                Files.readString(processed.toPath())
+                    .trim());
+            if (rule.equals("otherFile")) {
+                assertEquals(
+                    "version " + version,
+                    Files.readString(new File(projectDir, "build/resources/main/pack.mcmeta").toPath())
+                        .trim());
+            }
+        }
     }
 
     @Test
@@ -926,7 +1007,7 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "from", "filter" })
+    @ValueSource(strings = { "from", "filter", "duplicates", "permissions" })
     void shadowWithPlainJarRules_doesNotInheritThem(String rule) throws IOException {
         setupProject(SHADOW_PROPERTIES_FILE);
         writeResource("original");
@@ -934,6 +1015,8 @@ class GTNHGradlePluginFunctionalTest {
         final String configuration = switch (rule) {
             case "from" -> "from(\"extra.txt\") { into(\"extra\") }";
             case "filter" -> "filesMatching(\"pack.mcmeta\") { filter { line: String -> \"filtered\" } }";
+            case "duplicates" -> "from(\"src/main/resources\"); duplicatesStrategy = DuplicatesStrategy.INCLUDE";
+            case "permissions" -> "filesMatching(\"pack.mcmeta\") { permissions { unix(\"600\") } }";
             default -> throw new AssertionError(rule);
         };
         writeString(getBuildFile(), SIMPLE_BUILD_FILE + "\ntasks.jar { " + configuration + " }\n");
@@ -942,12 +1025,14 @@ class GTNHGradlePluginFunctionalTest {
 
         final Path jar = findJar("-dev.jar");
         assertEquals("original", readEntry(jar, "pack.mcmeta").trim());
+        assertEquals(1, countEntries(jar, "pack.mcmeta"));
+        assertEquals(0644, readPermissions(jar, "pack.mcmeta"));
         assertFalse(jarContainsEntry(jar, "extra/extra.txt"));
         assertFalse(jarContainsEntry(jar, "extra/"));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "mainClass", "shadowConfiguration", "storedCompression", "timestamps" })
+    @ValueSource(strings = { "mainClass", "shadowConfiguration", "storedCompression", "timestamps", "permissions" })
     void shadowWithOwnSettings_keepsThem(String rule) throws IOException {
         setupProject(SHADOW_PROPERTIES_FILE);
         writeResource("{}");
@@ -956,6 +1041,7 @@ class GTNHGradlePluginFunctionalTest {
             case "shadowConfiguration" -> "dependencies { \"shadow\"(\"com.google.code.findbugs:jsr305:3.0.2\") }";
             case "storedCompression" -> "tasks.shadowJar { entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED }";
             case "timestamps" -> "tasks.shadowJar { isPreserveFileTimestamps = true }";
+            case "permissions" -> "tasks.shadowJar { filePermissions { unix(\"600\") } }";
             default -> throw new AssertionError(rule);
         };
         writeString(getBuildFile(), SIMPLE_BUILD_FILE + "\n" + configuration + "\n");
@@ -972,19 +1058,17 @@ class GTNHGradlePluginFunctionalTest {
                 case "storedCompression" -> assertEquals(ZipEntry.STORED, entry.getMethod());
                 // Later than the constant Gradle writes for reproducible archives
                 case "timestamps" -> assertTrue(entry.getTime() > 1_000_000_000_000L);
+                case "permissions" -> assertEquals(0600, readPermissions(jar, "pack.mcmeta"));
                 default -> throw new AssertionError(rule);
             }
         }
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "INCLUDE", "FAIL" })
-    void shadowWithDuplicatePaths_keepsItsDuplicatesStrategy(String strategy) throws IOException {
+    @CsvSource({ "INCLUDE,2", "EXCLUDE,1", "FAIL,0" })
+    void shadowWithDuplicatePaths_keepsItsDuplicatesStrategy(String strategy, int copies) throws IOException {
         setupProject(SHADOW_PROPERTIES_FILE);
         writeResource("{}");
-        Files.createDirectories(
-            projectDir.toPath()
-                .resolve("src/main/resources"));
         writeString(new File(projectDir, "src/main/resources/duplicate.txt"), "resources");
         Files.createDirectories(
             projectDir.toPath()
@@ -992,23 +1076,23 @@ class GTNHGradlePluginFunctionalTest {
         writeString(new File(projectDir, "extraOutput/duplicate.txt"), "extra output");
         writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
             sourceSets.main { output.dir("extraOutput") }
-            tasks.jar { duplicatesStrategy = DuplicatesStrategy.EXCLUDE }
             tasks.shadowJar { duplicatesStrategy = DuplicatesStrategy.%s }
             """.formatted(strategy));
 
-        if (strategy.equals("FAIL")) {
-            createRunner("shadowJar").buildAndFail();
+        if (copies == 0) {
+            final BuildResult failed = createRunner("shadowJar").buildAndFail();
+            assertEquals(
+                TaskOutcome.FAILED,
+                failed.task(":shadowJar")
+                    .getOutcome());
+            assertTrue(
+                failed.getOutput()
+                    .contains("duplicate.txt"),
+                failed.getOutput());
             return;
         }
         createRunner("shadowJar").build();
-        int copies = 0;
-        try (ZipInputStream zip = new ZipInputStream(Files.newInputStream(findJar("-dev.jar")))) {
-            for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
-                copies += entry.getName()
-                    .equals("duplicate.txt") ? 1 : 0;
-            }
-        }
-        assertEquals(2, copies);
+        assertEquals(copies, countEntries(findJar("-dev.jar"), "duplicate.txt"));
     }
 
     @Test
@@ -1092,6 +1176,26 @@ class GTNHGradlePluginFunctionalTest {
             return new String(
                 zip.getInputStream(zip.getEntry(entry))
                     .readAllBytes());
+        }
+    }
+
+    private static int countEntries(Path jar, String name) throws IOException {
+        int count = 0;
+        try (ZipInputStream zip = new ZipInputStream(Files.newInputStream(jar))) {
+            for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                count += entry.getName()
+                    .equals(name) ? 1 : 0;
+            }
+        }
+        return count;
+    }
+
+    private static int readPermissions(Path jar, String entry) throws IOException {
+        // Java's own zip classes don't read them
+        try (var zip = new com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipFile(
+            jar)) {
+            return zip.getEntry(entry)
+                .getUnixMode() & 0777;
         }
     }
 

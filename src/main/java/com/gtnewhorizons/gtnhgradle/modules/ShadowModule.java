@@ -13,8 +13,11 @@ import com.gtnewhorizons.retrofuturagradle.mcp.ReobfuscatedJar;
 import org.gradle.api.Project;
 import org.gradle.api.artifacts.Configuration;
 import org.gradle.api.artifacts.ConfigurationContainer;
+import org.gradle.api.file.DuplicatesStrategy;
 import org.gradle.api.file.FileCollection;
+import org.gradle.api.file.FilePermissions;
 import org.gradle.api.file.RegularFile;
+import org.gradle.api.provider.Property;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.PathSensitivity;
 import org.gradle.api.tasks.TaskContainer;
@@ -30,6 +33,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,6 +46,7 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
 import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
 
 /** Shadowed dependency support */
 public class ShadowModule implements GTNHModule {
@@ -114,9 +119,15 @@ public class ShadowModule implements GTNHModule {
         final TaskProvider<Jar> jarTask = tasks.named("jar", Jar.class);
         final Provider<RegularFile> plainJar = jarTask.flatMap(AbstractArchiveTask::getArchiveFile);
         // Through providers: a task held by an action can't go into the configuration cache
-        final Provider<Boolean> sameJarSettings = project.provider(
-            () -> cfgs.getByName("shadow")
-                .isEmpty() && archiveOptions(shadowJar.get()).equals(archiveOptions(jarTask.get())));
+        final Property<Boolean> sameJarSettings = project.getObjects()
+            .property(Boolean.class);
+        sameJarSettings.set(
+            project.provider(
+                () -> cfgs.getByName("shadow")
+                    .isEmpty() && hasSettingsOf(shadowJar.get(), jarTask.get())
+                    && !ArchiveFastPath.runsAfter(jarTask.get(), shadowJar.get())));
+        // Decided with the task graph, running tasks can't read task dependencies
+        sameJarSettings.finalizeValueOnRead();
         shadowJar.configure(sj -> {
             final Set<String> defaultCopyActions = ArchiveFastPath.copyActions(sj);
             final String defaultSignature = archiveSignature(sj);
@@ -159,11 +170,12 @@ public class ShadowModule implements GTNHModule {
         });
         // jar is intermediate when shadow is enabled - shadowJar consumes it
         tasks.named("jar", Jar.class)
-            .configure(
-                j -> {
-                    j.getArchiveClassifier()
-                        .set("dev-preshadow");
-                });
+            .configure(j -> {
+                j.getArchiveClassifier()
+                    .set("dev-preshadow");
+                // Shadow's default, so that this task doesn't reject files shadowJar can handle
+                j.setDuplicatesStrategy(DuplicatesStrategy.EXCLUDE);
+            });
 
         for (final String outgoingConfig : ImmutableList.of("runtimeElements", "apiElements")) {
             final Configuration outgoing = cfgs.getByName(outgoingConfig);
@@ -220,9 +232,25 @@ public class ShadowModule implements GTNHModule {
         return signature.toString();
     }
 
-    /** @return The archive settings a copy of the plain jar would not apply */
+    /** @return Whether a copy of the plain jar has what shadowJar would set on its entries */
+    private static boolean hasSettingsOf(ShadowJar shadowJar, Jar plainJar) {
+        // Copy actions can set permissions too
+        return archiveOptions(shadowJar).equals(archiveOptions(plainJar)) && !plainJar.getRootSpec()
+            .hasCustomActions();
+    }
+
     private static List<Object> archiveOptions(Jar task) {
-        return List.of(task.getEntryCompression(), task.isPreserveFileTimestamps(), task.isReproducibleFileOrder());
+        return Arrays.asList(
+            task.getEntryCompression(),
+            task.isPreserveFileTimestamps(),
+            task.isReproducibleFileOrder(),
+            ArchiveFastPath.entryTimestamp(task),
+            task.getFilePermissions()
+                .map(FilePermissions::toUnixNumeric)
+                .getOrNull(),
+            task.getDirPermissions()
+                .map(FilePermissions::toUnixNumeric)
+                .getOrNull());
     }
 
     /** @return Whether shadowJar only packs the source set outputs, so no main class or R8 either */
@@ -300,8 +328,19 @@ public class ShadowModule implements GTNHModule {
         }
 
         final File shadowManifest = packed.remove("META-INF/" + MANIFEST_IN_META_INF);
+        ArchiveFastPath.addWithParents(entries, JarFile.MANIFEST_NAME);
+        packed.keySet()
+            .forEach(name -> ArchiveFastPath.addWithParents(entries, name));
         final Map<File, JarEntry> jarEntries = new HashMap<>();
         try (JarFile jar = new JarFile(plainJar.toFile())) {
+            final Set<String> seen = new HashSet<>();
+            if (jar.stream()
+                .map(ZipEntry::getName)
+                .anyMatch(name -> entries.contains(name) && !seen.add(name))) {
+                sj.getLogger()
+                    .info("Not copying the plain jar: it has several entries with the same path, shadowing normally");
+                return null;
+            }
             for (final Map.Entry<String, File> file : packed.entrySet()) {
                 final JarEntry entry = jar.getJarEntry(file.getKey());
                 if (entry == null) {
@@ -333,14 +372,6 @@ public class ShadowModule implements GTNHModule {
             return null;
         }
 
-        entries.add(JarFile.MANIFEST_NAME);
-        entries.add("META-INF/");
-        for (final String name : packed.keySet()) {
-            entries.add(name);
-            for (int slash = name.indexOf('/'); slash >= 0; slash = name.indexOf('/', slash + 1)) {
-                entries.add(name.substring(0, slash + 1));
-            }
-        }
         return entries;
     }
 
