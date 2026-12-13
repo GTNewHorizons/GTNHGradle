@@ -818,6 +818,24 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @Test
+    void apiJar_packsProcessedResourcesOnce() throws IOException {
+        setupArchiveProject();
+        final File resources = new File(projectDir, "src/main/resources/com/myname/mymodid/api");
+        Files.createDirectories(resources.toPath());
+        writeString(new File(resources, "metadata.json"), "original");
+        writeString(getBuildFile(), Files.readString(getBuildFile().toPath()) + """
+            tasks.processResources { filesMatching("**/metadata.json") { filter { "processed" } } }
+            """);
+
+        createRunner("apiJar").build();
+
+        final Path jar = findJar("-api-predowngrade.jar");
+        assertEquals("processed", readEntry(jar, "com/myname/mymodid/api/metadata.json").trim());
+        assertEquals(1, countEntries(jar, "com/myname/mymodid/api/metadata.json"));
+        assertTrue(jarContainsEntry(jar, "com/myname/mymodid/api/Api.java"));
+    }
+
+    @Test
     void wildcardImportCheck_keepsResultsForMatchingPathsInDifferentRoots() throws IOException {
         setupProject(SIMPLE_PROPERTIES_FILE);
         final File first = new File(projectDir, "src/main/java/com/myname/mymodid/Imports.java");
