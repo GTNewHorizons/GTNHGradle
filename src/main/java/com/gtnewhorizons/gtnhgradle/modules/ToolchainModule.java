@@ -26,6 +26,7 @@ import org.gradle.api.artifacts.ModuleDependency;
 import org.gradle.api.artifacts.ModuleVersionSelector;
 import org.gradle.api.artifacts.dsl.DependencyHandler;
 import org.gradle.api.artifacts.dsl.RepositoryHandler;
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository;
 import org.gradle.api.java.archives.Manifest;
 import org.gradle.api.plugins.BasePluginExtension;
 import org.gradle.api.plugins.ExtraPropertiesExtension;
@@ -48,6 +49,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.kotlin.gradle.dsl.KotlinBaseExtension;
 
 import javax.inject.Inject;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -83,6 +85,14 @@ public abstract class ToolchainModule implements GTNHModule {
 
         // Set up required repositories
         final RepositoryHandler repos = project.getRepositories();
+        // A 429 from Maven Central stops Gradle before it can try GTNH Maven.
+        final URI mavenCentral = URI.create(RepositoryHandler.MAVEN_CENTRAL_URL);
+        repos.withType(MavenArtifactRepository.class)
+            .configureEach(mvn -> {
+                if (mavenCentral.equals(mvn.getUrl())) {
+                    mvn.mavenContent(content -> content.excludeGroup("com.github.GTNewHorizons"));
+                }
+            });
         repos.maven(mvn -> {
             mvn.setName("GTNH Maven");
             mvn.setUrl("https://nexus.gtnewhorizons.com/repository/public/");
