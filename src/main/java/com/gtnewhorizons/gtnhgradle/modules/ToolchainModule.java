@@ -454,7 +454,7 @@ public abstract class ToolchainModule implements GTNHModule {
                 final Object mainResources = mainSourceSet.getResources();
                 final File projectDir = project.getProjectDir();
                 final Provider<Boolean> onlyMainMcmodInfo = project
-                    .provider(() -> addsOnlyOtherFiles(t.getRootSpec(), mainResources, projectDir));
+                    .provider(() -> addsOnlyOtherFiles(t, mainResources, projectDir));
                 // Without one in the main resources, or with other sources build scripts added, one may come from them
                 t.getInputs()
                     .property(
@@ -564,13 +564,20 @@ public abstract class ToolchainModule implements GTNHModule {
         }
     }
 
-    /**
-     * @param spec          A spec of processResources
-     * @param mainResources The main resources
-     * @param projectDir    The project directory
-     * @return Whether it only adds single files other than mcmod.info to the main resources, like RFG's refmap
-     */
-    private static boolean addsOnlyOtherFiles(CopySpecInternal spec, Object mainResources, File projectDir) {
+    /** @return Whether it only adds single files other than mcmod.info to the main resources, like RFG's refmap */
+    private static boolean addsOnlyOtherFiles(ProcessResources task, Object mainResources, File projectDir) {
+        // The Java plugin adds them to the main spec, a child of the root. Build scripts' from() goes below it.
+        for (final CopySpecInternal mainSpec : task.getRootSpec()
+            .getChildren()) {
+            if (!addsOnlyOtherFiles(mainSpec, mainResources, projectDir)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @param mainResources The main resources, if this spec may hold them without copying mcmod.info elsewhere */
+    private static boolean addsOnlyOtherFiles(CopySpecInternal spec, @Nullable Object mainResources, File projectDir) {
         if (spec instanceof DefaultCopySpec copySpec) {
             for (final Object source : copySpec.getSourcePaths()) {
                 if (source != mainResources && !isFileNotNamedMcmodInfo(source, projectDir)) {
@@ -579,7 +586,7 @@ public abstract class ToolchainModule implements GTNHModule {
             }
         }
         for (final CopySpecInternal child : spec.getChildren()) {
-            if (!addsOnlyOtherFiles(child, mainResources, projectDir)) {
+            if (!addsOnlyOtherFiles(child, null, projectDir)) {
                 return false;
             }
         }

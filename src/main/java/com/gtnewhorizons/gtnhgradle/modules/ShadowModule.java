@@ -18,6 +18,8 @@ import org.gradle.api.execution.TaskExecutionGraph;
 import org.gradle.api.file.DuplicateFileCopyingException;
 import org.gradle.api.file.DuplicatesStrategy;
 import org.gradle.api.file.FileCollection;
+import org.gradle.api.internal.file.copy.DefaultCopySpec;
+import org.gradle.api.internal.file.copy.CopySpecInternal;
 import org.gradle.api.file.FilePermissions;
 import org.gradle.api.file.RegularFile;
 import org.gradle.api.plugins.JavaPlugin;
@@ -53,6 +55,7 @@ import java.util.jar.Manifest;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.function.Predicate;
 
 /** Shadowed dependency support */
 public class ShadowModule implements GTNHModule {
@@ -142,8 +145,9 @@ public class ShadowModule implements GTNHModule {
             final Property<Boolean> copiesPlainJar = project.getObjects()
                 .property(Boolean.class);
             copiesPlainJar.set(
-                project
-                    .provider(() -> packsLikeThePlainJar(shadowJar.get(), defaultSignature) && sameJarSettings.get()));
+                project.provider(
+                    () -> packsLikeThePlainJar(shadowJar.get(), defaultSignature, ShadowModule::isSurelyEmpty)
+                        && sameJarSettings.get()));
             copiesPlainJar.finalizeValueOnRead();
             sj.getInputs()
                 .files(
@@ -151,7 +155,9 @@ public class ShadowModule implements GTNHModule {
                 .withPropertyName("plainJarIfNothingShadowed")
                 .withPathSensitivity(PathSensitivity.NONE);
             ArchiveFastPath.replacePackaging(sj, t -> {
-                if (!copiesPlainJar.get()) {
+                // Task actions may change it since, like a relocation in doFirst. Its inputs are built by now.
+                if (!copiesPlainJar.get()
+                    || !packsLikeThePlainJar((ShadowJar) t, defaultSignature, FileCollection::isEmpty)) {
                     return false;
                 }
                 final Path source = plainJar.get()
@@ -182,27 +188,49 @@ public class ShadowModule implements GTNHModule {
         // jar is intermediate when shadow is enabled - shadowJar consumes it
         // Copying can build it where nothing else needs it, and Gradle's default fails on duplicate paths shadowJar
         // may accept. So it keeps them, the same in every build as that's an input, and fails if the build needs it.
+        final Property<DuplicatesStrategy> ownStrategy = project.getObjects()
+            .property(DuplicatesStrategy.class);
         final Property<DuplicatesStrategy> rejectedDuplicates = project.getObjects()
             .property(DuplicatesStrategy.class);
         jarTask.configure(j -> {
             j.getArchiveClassifier()
                 .set("dev-preshadow");
-            j.doLast("Reject duplicate paths", t -> rejectDuplicates((Jar) t, rejectedDuplicates));
+            // A jar built for the shortcut alone can be up to date with them
+            j.getOutputs()
+                .upToDateWhen(t -> !rejectedDuplicates.isPresent() || findDuplicate((Jar) t) == null);
+            j.doLast("Reject duplicate paths", t -> {
+                final String duplicate = rejectedDuplicates.isPresent() ? findDuplicate((Jar) t) : null;
+                if (duplicate != null) {
+                    // As Gradle would have with the strategy the jar had
+                    throw new DuplicateFileCopyingException(
+                        rejectedDuplicates.get() == DuplicatesStrategy.FAIL
+                            ? "Encountered duplicate path \"" + duplicate
+                                + "\" during copy operation configured with DuplicatesStrategy.FAIL"
+                            : "Entry " + duplicate
+                                + " is a duplicate but no duplicate handling strategy has been set.");
+                }
+            });
         });
+        // After the build scripts, to see the strategy they set
+        project.afterEvaluate(p -> jarTask.configure(j -> {
+            // Gradle's default reads as INCLUDE, but fails on duplicates
+            final DuplicatesStrategy strategy = j.getRootSpec()
+                .buildRootResolver()
+                .isDefaultDuplicateStrategy() ? DuplicatesStrategy.INHERIT : j.getDuplicatesStrategy();
+            // Rules for some files are left to Gradle, which then rejects them in every build
+            if ((strategy == DuplicatesStrategy.INHERIT || strategy == DuplicatesStrategy.FAIL)
+                && hasOneDuplicatesStrategy(j)) {
+                ownStrategy.set(strategy);
+                j.setDuplicatesStrategy(DuplicatesStrategy.INCLUDE);
+            }
+        }));
         final String jarPath = project.absoluteProjectPath(JavaPlugin.JAR_TASK_NAME);
         project.getGradle()
             .getTaskGraph()
             .whenReady(graph -> {
-                if (!graph.hasTask(jarPath)) {
-                    return;
-                }
-                final Jar jar = jarTask.get();
-                final DuplicatesStrategy strategy = jar.getDuplicatesStrategy();
-                if (strategy == DuplicatesStrategy.INHERIT || strategy == DuplicatesStrategy.FAIL) {
-                    jar.setDuplicatesStrategy(DuplicatesStrategy.INCLUDE);
-                    if (isNeededBesides(graph, jar, shadowJar.get())) {
-                        rejectedDuplicates.set(strategy);
-                    }
+                if (graph.hasTask(jarPath) && ownStrategy.isPresent()
+                    && isNeededBesides(graph, jarTask.get(), shadowJar.get())) {
+                    rejectedDuplicates.set(ownStrategy.get());
                 }
             });
 
@@ -264,8 +292,24 @@ public class ShadowModule implements GTNHModule {
     /** @return Whether a copy of the plain jar has what shadowJar would set on its entries */
     private static boolean hasSettingsOf(ShadowJar shadowJar, Jar plainJar) {
         // Copy actions can set permissions too
-        return archiveOptions(shadowJar).equals(archiveOptions(plainJar)) && !plainJar.getRootSpec()
-            .hasCustomActions();
+        return archiveOptions(shadowJar).equals(archiveOptions(plainJar)) && hasOneDuplicatesStrategy(plainJar);
+    }
+
+    /** @return Whether every file gets the jar's own duplicates strategy, with no copy action to change it */
+    private static boolean hasOneDuplicatesStrategy(Jar jar) {
+        final CopySpecInternal root = jar.getRootSpec();
+        return !root.hasCustomActions() && inheritsDuplicatesStrategy(root.getChildren());
+    }
+
+    private static boolean inheritsDuplicatesStrategy(Iterable<CopySpecInternal> specs) {
+        for (final CopySpecInternal spec : specs) {
+            if (!(spec instanceof DefaultCopySpec copySpec)
+                || copySpec.getDuplicatesStrategyForThisSpec() != DuplicatesStrategy.INHERIT
+                || !inheritsDuplicatesStrategy(spec.getChildren())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** @return Whether the build needs the jar for more than the copy shortcut of that task */
@@ -286,30 +330,27 @@ public class ShadowModule implements GTNHModule {
         return false;
     }
 
-    /** Fails as Gradle would have with the strategy the jar had */
-    private static void rejectDuplicates(Jar jar, Property<DuplicatesStrategy> rejected) {
-        if (!rejected.isPresent()) {
-            return;
+    /** @return A file path that the built jar holds twice, or null */
+    private static @Nullable String findDuplicate(Jar jar) {
+        final File file = jar.getArchiveFile()
+            .get()
+            .getAsFile();
+        if (!file.isFile()) {
+            return null;
         }
         final Set<String> names = new HashSet<>();
-        try (ZipFile zip = new ZipFile(
-            jar.getArchiveFile()
-                .get()
-                .getAsFile())) {
+        try (ZipFile zip = new ZipFile(file)) {
             for (final Enumeration<? extends ZipEntry> entries = zip.entries(); entries.hasMoreElements();) {
                 final String name = entries.nextElement()
                     .getName();
                 if (!name.endsWith("/") && !names.add(name)) {
-                    throw new DuplicateFileCopyingException(
-                        rejected.get() == DuplicatesStrategy.FAIL
-                            ? "Encountered duplicate path \"" + name
-                                + "\" during copy operation configured with DuplicatesStrategy.FAIL"
-                            : "Entry " + name + " is a duplicate but no duplicate handling strategy has been set.");
+                    return name;
                 }
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+        return null;
     }
 
     /** @return Whether it has no files, without reading task outputs, which may not exist yet */
@@ -334,8 +375,9 @@ public class ShadowModule implements GTNHModule {
     }
 
     /** @return Whether shadowJar only packs the source set outputs, so no main class or R8 either */
-    private static boolean packsLikeThePlainJar(ShadowJar sj, String defaultSignature) {
-        return shadowsNothing(sj) && defaultSignature.equals(archiveSignature(sj))
+    private static boolean packsLikeThePlainJar(ShadowJar sj, String defaultSignature,
+        Predicate<FileCollection> isEmpty) {
+        return shadowsNothing(sj, isEmpty) && defaultSignature.equals(archiveSignature(sj))
             && !sj.getMainClass()
                 .isPresent()
             && !(sj.getMinimizeJar()
@@ -352,7 +394,7 @@ public class ShadowModule implements GTNHModule {
     public static Provider<Boolean> shadowsNothing(Project project) {
         final TaskProvider<ShadowJar> shadowJar = project.getTasks()
             .named("shadowJar", ShadowJar.class);
-        return project.provider(() -> shadowsNothing(shadowJar.get()));
+        return project.provider(() -> shadowsNothing(shadowJar.get(), ShadowModule::isSurelyEmpty));
     }
 
     /**
@@ -468,15 +510,15 @@ public class ShadowModule implements GTNHModule {
         }
     }
 
-    private static boolean shadowsNothing(ShadowJar sj) {
+    private static boolean shadowsNothing(ShadowJar sj, Predicate<FileCollection> isEmpty) {
         // Not typed as Configuration: a reused configuration cache entry holds resolved file collections instead
         for (final Object shadowed : sj.getConfigurations()
             .get()) {
-            if (shadowed instanceof FileCollection files && !isSurelyEmpty(files)) {
+            if (shadowed instanceof FileCollection files && !isEmpty.test(files)) {
                 return false;
             }
         }
-        return isSurelyEmpty(sj.getIncludedDependencies()) && sj.getRelocators()
+        return isEmpty.test(sj.getIncludedDependencies()) && sj.getRelocators()
             .get()
             .isEmpty()
             && sj.getTransformers()

@@ -863,7 +863,7 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "directory", "file", "mainCopy", "uri" })
+    @ValueSource(strings = { "directory", "file", "mainCopy", "uri", "mainResources" })
     void mcmodInfoWithOtherSources_followsTheVersion(String source) throws IOException {
         setupProject(SIMPLE_PROPERTIES_FILE);
         writeResource("{}");
@@ -878,6 +878,7 @@ class GTNHGradlePluginFunctionalTest {
             case "file" -> "\"extra/extra.txt\"";
             case "mainCopy" -> "\"src/main/resources/mcmod.info\"";
             case "uri" -> "file(\"extra/mcmod.info\").toURI().toString()";
+            case "mainResources" -> "sourceSets.main.get().resources";
             default -> throw new AssertionError(source);
         };
         writeString(
@@ -1191,16 +1192,22 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "mainClass", "shadowConfiguration", "storedCompression", "timestamps", "permissions" })
+    @ValueSource(
+        strings = { "mainClass", "shadowConfiguration", "storedCompression", "timestamps", "permissions",
+            "relocationInDoFirst" })
     void shadowWithOwnSettings_keepsThem(String rule) throws IOException {
         setupProject(SHADOW_PROPERTIES_FILE);
         writeResource("{}");
+        writeString(
+            new File(projectDir, "src/main/java/com/myname/mymodid/MyMod.java"),
+            "package com.myname.mymodid; public class MyMod {}\n");
         final String configuration = switch (rule) {
             case "mainClass" -> "tasks.shadowJar { mainClass = \"com.myname.mymodid.Main\" }";
             case "shadowConfiguration" -> "dependencies { \"shadow\"(\"com.google.code.findbugs:jsr305:3.0.2\") }";
             case "storedCompression" -> "tasks.shadowJar { entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED }";
             case "timestamps" -> "tasks.shadowJar { isPreserveFileTimestamps = true }";
             case "permissions" -> "tasks.shadowJar { filePermissions { unix(\"600\") } }";
+            case "relocationInDoFirst" -> "tasks.shadowJar { doFirst { (this as com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar).relocate(\"com.myname.mymodid\", \"relocated.mymodid\") } }";
             default -> throw new AssertionError(rule);
         };
         writeString(getBuildFile(), SIMPLE_BUILD_FILE + "\n" + configuration + "\n");
@@ -1218,6 +1225,9 @@ class GTNHGradlePluginFunctionalTest {
                 // Later than the constant Gradle writes for reproducible archives
                 case "timestamps" -> assertTrue(entry.getTime() > 1_000_000_000_000L);
                 case "permissions" -> assertEquals(0600, readPermissions(jar, "pack.mcmeta"));
+                case "relocationInDoFirst" -> assertTrue(
+                    jarContainsEntry(jar, "relocated/mymodid/MyMod.class"),
+                    "a relocation added when shadowJar runs should apply");
                 default -> throw new AssertionError(rule);
             }
         }
@@ -1252,8 +1262,11 @@ class GTNHGradlePluginFunctionalTest {
         writeDuplicatePaths(
             strategy.equals("FAIL") ? "tasks.jar { duplicatesStrategy = DuplicatesStrategy.FAIL }\n" : "");
 
-        // Building it fails, as without the copy shortcut, but shadowJar alone packs them its own way
-        for (final String task : List.of("jar", "assemble")) {
+        // shadowJar alone packs them its own way, but building the jar fails as without the copy shortcut, even
+        // once that built it
+        createRunner("shadowJar").build();
+        assertEquals(1, countEntries(findJar("-dev.jar"), "duplicate.txt"));
+        for (final String task : List.of("jar", "assemble", "jar")) {
             final BuildResult failed = createRunner(task).buildAndFail();
             assertEquals(
                 TaskOutcome.FAILED,
@@ -1267,6 +1280,21 @@ class GTNHGradlePluginFunctionalTest {
         }
         createRunner("shadowJar").build();
         assertEquals(1, countEntries(findJar("-dev.jar"), "duplicate.txt"));
+    }
+
+    @Test
+    void shadowWithDuplicatePathsAllowedPerFile_buildsTheJar() throws IOException {
+        setupProject(SHADOW_PROPERTIES_FILE);
+        writeDuplicatePaths("""
+            tasks.jar {
+                duplicatesStrategy = DuplicatesStrategy.FAIL
+                filesMatching("duplicate.txt") { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
+            }
+            """);
+
+        createRunner("assemble").build();
+
+        assertEquals(2, countEntries(findJar("-dev-preshadow.jar"), "duplicate.txt"));
     }
 
     @Test
