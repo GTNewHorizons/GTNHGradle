@@ -88,6 +88,42 @@ class ArchiveFastPathTest {
     }
 
     @Test
+    void neverReadsTheDependenciesOfTheTasksItLooksFor() {
+        final Project project = newProject();
+        final Task test = project.task("test");
+        final Task shadowJar = project.task("shadowJar")
+            .dependsOn(project.provider(() -> {
+                throw new AssertionError("read the dependencies of shadowJar");
+            }));
+        final Task jar = project.task("jar")
+            .dependsOn(shadowJar);
+
+        assertTrue(ArchiveFastPath.runsAfter(jar, test, shadowJar));
+        assertFalse(ArchiveFastPath.runsAfter(test, jar, shadowJar));
+    }
+
+    @Test
+    void takesAbbreviatedExclusionsForAnyTask() {
+        final Project project = newProject();
+        final Task jar = project.task("jar");
+        final Task downgradeJar = project.task("downgradeJar");
+        project.task("checkWildcardImports");
+
+        for (final String excluded : List.of("jar", ":jar", "downJ", ":downJ")) {
+            project.getGradle()
+                .getStartParameter()
+                .setExcludedTaskNames(List.of(excluded));
+            assertTrue(ArchiveFastPath.isExcluded(jar, downgradeJar), excluded);
+        }
+        for (final String excluded : List.of("checkWildcardImports", ":checkWildcardImports")) {
+            project.getGradle()
+                .getStartParameter()
+                .setExcludedTaskNames(List.of(excluded));
+            assertFalse(ArchiveFastPath.isExcluded(jar, downgradeJar), excluded);
+        }
+    }
+
+    @Test
     void readsTheTimestampForAllEntries() {
         final Jar jar = newProject().getTasks()
             .create("jar", Jar.class);

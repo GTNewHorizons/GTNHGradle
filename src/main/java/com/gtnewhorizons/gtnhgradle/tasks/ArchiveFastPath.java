@@ -4,6 +4,7 @@ import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.ar
 import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 import com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipFile;
 import org.gradle.api.Action;
+import org.gradle.api.Project;
 import org.gradle.api.Task;
 import org.gradle.api.internal.TaskInternal;
 import org.gradle.api.internal.file.copy.CopySpecInternal;
@@ -123,18 +124,24 @@ public final class ArchiveFastPath {
     }
 
     /**
-     * @param tasks Tasks of one build
-     * @return Whether the command line leaves one of them out
+     * @param tasks Tasks of one project
+     * @return Whether the command line may leave one of them out
      */
     public static boolean isExcluded(Task... tasks) {
-        for (final String excluded : tasks[0].getProject()
-            .getGradle()
+        final Project project = tasks[0].getProject();
+        final Set<String> names = project.getTasks()
+            .getNames();
+        for (final String excluded : project.getGradle()
             .getStartParameter()
             .getExcludedTaskNames()) {
             for (final Task task : tasks) {
                 if (excluded.equals(task.getName()) || excluded.equals(task.getPath())) {
                     return true;
                 }
+            }
+            // Gradle also takes abbreviations, which may stand for one of them
+            if (!names.contains(excluded.substring(excluded.lastIndexOf(':') + 1))) {
+                return true;
             }
         }
         return false;
@@ -143,16 +150,17 @@ public final class ArchiveFastPath {
     /**
      * Only for use while the task graph is built, running tasks can't read task dependencies.
      *
-     * @param task  A task
-     * @param other Another task of the same project
-     * @return Whether the first task has to run after the other one, which makes depending on it circular
+     * @param task   A task
+     * @param others Other tasks of the same project, whose dependencies are never read
+     * @return Whether the first task has to run after one of the others, which makes depending on it circular
      */
-    public static boolean runsAfter(Task task, Task other) {
+    public static boolean runsAfter(Task task, Task... others) {
         final Set<Task> seen = new HashSet<>();
         final Deque<Task> pending = new ArrayDeque<>(List.of(task));
+        final List<Task> targets = List.of(others);
         while (!pending.isEmpty()) {
             final Task next = pending.remove();
-            if (next.equals(other)) {
+            if (targets.contains(next)) {
                 return true;
             }
             if (next.getProject()

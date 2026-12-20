@@ -62,6 +62,7 @@ import javax.inject.Inject;
 import java.io.File;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.InvalidPathException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -470,7 +471,9 @@ public abstract class ToolchainModule implements GTNHModule {
                         if (!MCMOD_INFO.equals(fcd.getSourcePath())) {
                             return;
                         }
-                        if (separateMcmodInfo.get() && mcmodInfo.contains(fcd.getFile())) {
+                        // processMcmodInfo only writes the one at the root, other copies stay here
+                        if (separateMcmodInfo.get() && MCMOD_INFO.equals(fcd.getPath())
+                            && mcmodInfo.contains(fcd.getFile())) {
                             fcd.exclude();
                         } else {
                             fcd.expand(expandedProperties);
@@ -604,10 +607,17 @@ public abstract class ToolchainModule implements GTNHModule {
         if (value instanceof RegularFile regularFile) {
             return regularFile.getAsFile();
         }
-        final File file = value instanceof File plainFile ? plainFile
-            : value instanceof CharSequence path ? projectDir.toPath()
-                .resolve(path.toString())
-                .toFile() : null;
+        File file = value instanceof File plainFile ? plainFile : null;
+        if (value instanceof CharSequence path) {
+            try {
+                file = projectDir.toPath()
+                    .resolve(path.toString())
+                    .toFile();
+            } catch (InvalidPathException e) {
+                // Like a URI, which Gradle reads too
+                return null;
+            }
+        }
         return file != null && file.isFile() ? file : null;
     }
 

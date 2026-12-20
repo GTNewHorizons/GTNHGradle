@@ -307,7 +307,7 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "downgradeJar", ":jar" })
+    @ValueSource(strings = { "downgradeJar", ":jar", "downJ" })
     void jvmDowngraderModeWithoutTheJar_testsUseDowngradedClasses(String excluded) throws IOException {
         setupProject("""
             modName = MyMod
@@ -863,7 +863,7 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "directory", "file" })
+    @ValueSource(strings = { "directory", "file", "mainCopy", "uri" })
     void mcmodInfoWithOtherSources_followsTheVersion(String source) throws IOException {
         setupProject(SIMPLE_PROPERTIES_FILE);
         writeResource("{}");
@@ -871,13 +871,18 @@ class GTNHGradlePluginFunctionalTest {
         Files.createDirectories(
             projectDir.toPath()
                 .resolve("extra"));
-        final boolean directory = source.equals("directory");
+        final boolean directory = !source.equals("file");
         writeString(new File(projectDir, directory ? "extra/mcmod.info" : "extra/extra.txt"), MCMOD_INFO);
+        final String from = switch (source) {
+            case "directory" -> "\"extra\"";
+            case "file" -> "\"extra/extra.txt\"";
+            case "mainCopy" -> "\"src/main/resources/mcmod.info\"";
+            case "uri" -> "file(\"extra/mcmod.info\").toURI().toString()";
+            default -> throw new AssertionError(source);
+        };
         writeString(
             getBuildFile(),
-            SIMPLE_BUILD_FILE + "tasks.processResources { from(\""
-                + (directory ? "extra" : "extra/extra.txt")
-                + "\") { into(\"other\") } }\n");
+            SIMPLE_BUILD_FILE + "tasks.processResources { from(" + from + ") { into(\"other\") } }\n");
 
         for (final String version : List.of("1.0.0", "1.0.1")) {
             final BuildResult result = createRunner("processMcmodInfo", "processResources")
@@ -890,6 +895,9 @@ class GTNHGradlePluginFunctionalTest {
                             .resolve("build/resources/main/other/mcmod.info"))
                         .contains("\"version\": \"" + version + "\""),
                     "an mcmod.info from another source should get the new version");
+                assertFalse(
+                    new File(projectDir, "build/resources/main/mcmod.info").exists(),
+                    "processMcmodInfo should still write the main one");
             } else if (version.equals("1.0.1")) {
                 // A single file, like RFG's refmap, is no mcmod.info
                 assertEquals(
@@ -984,13 +992,22 @@ class GTNHGradlePluginFunctionalTest {
         assertFalse(output.contains(":jar SKIPPED"), "shadowJar should shadow normally when there are dependencies");
     }
 
-    @Test
-    void shadowWithIncludedDependencies_shadowsThem() throws IOException {
+    @ParameterizedTest
+    @ValueSource(strings = { "file", "taskOutput" })
+    void shadowWithIncludedDependencies_shadowsThem(String source) throws IOException {
         setupProject(SHADOW_PROPERTIES_FILE);
         writeJar(new File(projectDir, "library.jar"), Map.of("example/items.txt", "items".getBytes()));
-        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+        // A task output can't be read before the task ran
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + (source.equals("file") ? """
             tasks.shadowJar { includedDependencies.from(files("library.jar")) }
-            """);
+            """ : """
+            val library = tasks.register<Jar>("library") {
+                archiveFileName = "library.jar"
+                destinationDirectory = layout.buildDirectory.dir("library")
+                from(zipTree("library.jar"))
+            }
+            tasks.shadowJar { includedDependencies.from(library.flatMap { it.archiveFile }.map { it.asFile }) }
+            """));
 
         createRunner("shadowJar").build();
 
@@ -1005,8 +1022,10 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "dependsOn", "mustRunAfter" })
-    void jvmDowngraderModeWithShadowAndJarAfterTests_buildsTheTaskGraph(String rule) throws IOException {
+    @ValueSource(
+        strings = { "dependsOn(\"test\")", "mustRunAfter(\"test\")", "dependsOn(\"shadowJar\")",
+            "mustRunAfter(\"shadowJar\")" })
+    void jvmDowngraderModeWithShadowAndJarAfterOtherTasks_buildsTheTaskGraph(String rule) throws IOException {
         setupProject("""
             modName = MyMod
             modId = mymodid
@@ -1014,7 +1033,7 @@ class GTNHGradlePluginFunctionalTest {
             enableModernJavaSyntax = jvmDowngrader
             usesShadowedDependencies = true
             """);
-        writeString(getBuildFile(), SIMPLE_BUILD_FILE + "tasks.jar { " + rule + "(\"test\") }\n");
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + "tasks.jar { " + rule + " }\n");
 
         final String output = createRunner("build", "--dry-run").build()
             .getOutput();
@@ -1208,11 +1227,7 @@ class GTNHGradlePluginFunctionalTest {
     @CsvSource({ "INCLUDE,2", "EXCLUDE,1", "FAIL,0" })
     void shadowWithDuplicatePaths_keepsItsDuplicatesStrategy(String strategy, int copies) throws IOException {
         setupProject(SHADOW_PROPERTIES_FILE);
-        // The plain jar accepts them, so shadowJar has to handle them after it
-        writeDuplicatePaths("""
-            tasks.jar { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
-            tasks.shadowJar { duplicatesStrategy = DuplicatesStrategy.%s }
-            """.formatted(strategy));
+        writeDuplicatePaths("tasks.shadowJar { duplicatesStrategy = DuplicatesStrategy.%s }\n".formatted(strategy));
 
         if (copies == 0) {
             final BuildResult failed = createRunner("shadowJar").buildAndFail();
@@ -1237,20 +1252,35 @@ class GTNHGradlePluginFunctionalTest {
         writeDuplicatePaths(
             strategy.equals("FAIL") ? "tasks.jar { duplicatesStrategy = DuplicatesStrategy.FAIL }\n" : "");
 
-        final BuildResult failed = createRunner("jar").buildAndFail();
-        assertEquals(
-            TaskOutcome.FAILED,
-            failed.task(":jar")
-                .getOutcome());
-        assertTrue(
-            failed.getOutput()
-                .contains("duplicate.txt"),
-            failed.getOutput());
-        if (strategy.equals("FAIL")) {
-            // With a strategy of its own, shadowJar shouldn't need the plain jar
-            createRunner("shadowJar").build();
-            assertEquals(1, countEntries(findJar("-dev.jar"), "duplicate.txt"));
+        // Building it fails, as without the copy shortcut, but shadowJar alone packs them its own way
+        for (final String task : List.of("jar", "assemble")) {
+            final BuildResult failed = createRunner(task).buildAndFail();
+            assertEquals(
+                TaskOutcome.FAILED,
+                failed.task(":jar")
+                    .getOutcome(),
+                task);
+            assertTrue(
+                failed.getOutput()
+                    .contains("duplicate.txt"),
+                failed.getOutput());
         }
+        createRunner("shadowJar").build();
+        assertEquals(1, countEntries(findJar("-dev.jar"), "duplicate.txt"));
+    }
+
+    @Test
+    void jvmDowngraderModeWithShadowAndDuplicatePaths_runsTheTests() throws IOException {
+        setupProject("""
+            modName = MyMod
+            modId = mymodid
+            modGroup = com.myname.mymodid
+            enableModernJavaSyntax = jvmDowngrader
+            usesShadowedDependencies = true
+            """);
+        writeDuplicatePaths("");
+
+        createRunner("test").build();
     }
 
     private void writeDuplicatePaths(String buildScript) throws IOException {
