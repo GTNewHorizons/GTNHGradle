@@ -173,6 +173,20 @@ class CheckWildcardImportsTaskTest {
     }
 
     @Test
+    void readsAnnotationArgumentsOnTheNextLines() throws IOException {
+        assertEquals(List.of(":8: import java.util.*;"), scan("""
+            @Deprecated
+            (since = "1")
+            @ com.example.Marker // comment
+            /* comment */ (
+                value = 1)
+            @Other
+            package com.example;
+            import java.util.*;
+            """));
+    }
+
+    @Test
     void ignoresCommentsAndQuotesInsideLiterals() throws IOException {
         assertEquals(List.of(":6: import java.util.*;"), scan("""
             @Link("https://example.com/a?b=(c)")

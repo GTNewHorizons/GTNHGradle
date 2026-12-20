@@ -133,6 +133,8 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
         private @Nullable String blockEnd;
         private boolean suppressed;
         private boolean seenPackageOrImport;
+        /** An annotation name ended a line, its arguments may follow */
+        private boolean afterAnnotationName;
         private int annotationParens;
         private int statementLine;
         private int lineNumber;
@@ -199,7 +201,10 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
                             .trim();
                         continue;
                     }
-                    if (!seenPackageOrImport && (annotationParens > 0 || code.charAt(0) == '@')) {
+                    final boolean annotationArguments = afterAnnotationName && code.charAt(0) == '(';
+                    afterAnnotationName = false;
+                    if (!seenPackageOrImport
+                        && (annotationParens > 0 || code.charAt(0) == '@' || annotationArguments)) {
                         code = skipAnnotation(code);
                         continue;
                     }
@@ -233,13 +238,18 @@ public abstract class CheckWildcardImportsTask extends DefaultTask {
         private String skipAnnotation(String code) {
             String rest = code;
             if (annotationParens == 0) {
-                int nameEnd = 1;
-                while (nameEnd < rest.length()
-                    && (Character.isJavaIdentifierPart(rest.charAt(nameEnd)) || rest.charAt(nameEnd) == '.')) {
-                    nameEnd++;
+                if (rest.charAt(0) == '@') {
+                    rest = rest.substring(1)
+                        .trim();
+                    int nameEnd = 0;
+                    while (nameEnd < rest.length()
+                        && (Character.isJavaIdentifierPart(rest.charAt(nameEnd)) || rest.charAt(nameEnd) == '.')) {
+                        nameEnd++;
+                    }
+                    rest = rest.substring(nameEnd)
+                        .trim();
+                    afterAnnotationName = rest.isEmpty();
                 }
-                rest = rest.substring(nameEnd)
-                    .trim();
                 if (!rest.startsWith("(")) {
                     return rest;
                 }

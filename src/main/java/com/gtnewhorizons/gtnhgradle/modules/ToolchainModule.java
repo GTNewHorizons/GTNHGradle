@@ -30,8 +30,11 @@ import org.gradle.api.artifacts.dsl.RepositoryHandler;
 import org.gradle.api.file.Directory;
 import org.gradle.api.file.DuplicatesStrategy;
 import org.gradle.api.file.FileTree;
+import org.gradle.api.file.RegularFile;
 import org.gradle.api.internal.file.copy.CopySpecInternal;
 import org.gradle.api.internal.file.copy.CopySpecResolver;
+import org.gradle.api.internal.file.copy.DefaultCopySpec;
+import org.gradle.api.internal.provider.ProviderInternal;
 import org.gradle.api.java.archives.Manifest;
 import org.gradle.api.plugins.BasePluginExtension;
 import org.gradle.api.plugins.ExtraPropertiesExtension;
@@ -52,9 +55,11 @@ import org.gradle.jvm.toolchain.JavaToolchainService;
 import org.gradle.jvm.toolchain.JvmVendorSpec;
 import org.gradle.language.jvm.tasks.ProcessResources;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.kotlin.gradle.dsl.KotlinBaseExtension;
 
 import javax.inject.Inject;
+import java.io.File;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -445,14 +450,19 @@ public abstract class ToolchainModule implements GTNHModule {
             });
             processResources.configure(t -> {
                 final Map<String, String> expandedProperties = getMcmodInfoProperties().get();
-                // Without one in the main resources, it may come from another source that build scripts added
+                final Object mainResources = mainSourceSet.getResources();
+                final File projectDir = project.getProjectDir();
+                final Provider<Boolean> onlyMainMcmodInfo = project
+                    .provider(() -> addsOnlyOtherFiles(t.getRootSpec(), mainResources, projectDir));
+                // Without one in the main resources, or with other sources build scripts added, one may come from them
                 t.getInputs()
                     .property(
                         "mcmodInfoProperties",
-                        separateMcmodInfo.zip(
-                            mcmodInfo.getElements(),
-                            (separate, files) -> separate && !files.isEmpty() ? Map.<String, String>of()
-                                : expandedProperties));
+                        separateMcmodInfo.zip(onlyMainMcmodInfo, (separate, only) -> separate && only)
+                            .zip(
+                                mcmodInfo.getElements(),
+                                (separate, files) -> separate && !files.isEmpty() ? Map.<String, String>of()
+                                    : expandedProperties));
                 // Unlike filesMatching, this doesn't count as a custom action
                 for (final CopySpecInternal spec : t.getRootSpec()
                     .getChildren()) {
@@ -549,6 +559,56 @@ public abstract class ToolchainModule implements GTNHModule {
             tasks.named(serverTaskName, RunMinecraftTask.class)
                 .configure(t -> t.setWorkingDir(gtnh.configuration.runServerDirectory));
         }
+    }
+
+    /**
+     * @param spec          A spec of processResources
+     * @param mainResources The main resources
+     * @param projectDir    The project directory
+     * @return Whether it only adds single files other than mcmod.info to the main resources, like RFG's refmap
+     */
+    private static boolean addsOnlyOtherFiles(CopySpecInternal spec, Object mainResources, File projectDir) {
+        if (spec instanceof DefaultCopySpec copySpec) {
+            for (final Object source : copySpec.getSourcePaths()) {
+                if (source != mainResources && !isFileNotNamedMcmodInfo(source, projectDir)) {
+                    return false;
+                }
+            }
+        }
+        for (final CopySpecInternal child : spec.getChildren()) {
+            if (!addsOnlyOtherFiles(child, mainResources, projectDir)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isFileNotNamedMcmodInfo(Object source, File projectDir) {
+        final File file = asFile(source, projectDir);
+        return file != null && !file.getName()
+            .equals(MCMOD_INFO);
+    }
+
+    /** Doesn't read task outputs, as they may not exist yet: whether those are files is unknown. */
+    private static @Nullable File asFile(Object source, File projectDir) {
+        Object value = source;
+        if (value instanceof ProviderInternal<?> provider) {
+            final boolean[] produced = { false };
+            provider.getProducer()
+                .visitProducerTasks(task -> produced[0] = true);
+            if (produced[0]) {
+                return null;
+            }
+            value = provider.getOrNull();
+        }
+        if (value instanceof RegularFile regularFile) {
+            return regularFile.getAsFile();
+        }
+        final File file = value instanceof File plainFile ? plainFile
+            : value instanceof CharSequence path ? projectDir.toPath()
+                .resolve(path.toString())
+                .toFile() : null;
+        return file != null && file.isFile() ? file : null;
     }
 
     /**

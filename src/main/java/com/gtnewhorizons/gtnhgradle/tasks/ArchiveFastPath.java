@@ -100,11 +100,14 @@ public final class ArchiveFastPath {
     /**
      * @param task            A jar task
      * @param allowedExcludes Exclude patterns that don't count
-     * @return Whether the jar is always built, with every file unchanged and at its own path
+     * @return Whether the jar is always built, with every file unchanged and at its own path, by its own action only
      */
     public static boolean packsEverything(Jar task, Set<String> allowedExcludes) {
         final CopySpecInternal rootSpec = task.getRootSpec();
-        final boolean[] packsEverything = { !canBeSkipped(task) && !rootSpec.hasCustomActions()
+        // A doFirst or doLast action can change the rules or the written jar
+        final boolean[] packsEverything = { !canBeSkipped(task) && task.getActions()
+            .size() == 1
+            && !rootSpec.hasCustomActions()
             && rootSpec.buildRootResolver()
                 .getDestPath()
                 .getPathString()
@@ -117,6 +120,24 @@ public final class ArchiveFastPath {
                 && spec.getAllExcludeSpecs()
                     .isEmpty());
         return packsEverything[0];
+    }
+
+    /**
+     * @param tasks Tasks of one build
+     * @return Whether the command line leaves one of them out
+     */
+    public static boolean isExcluded(Task... tasks) {
+        for (final String excluded : tasks[0].getProject()
+            .getGradle()
+            .getStartParameter()
+            .getExcludedTaskNames()) {
+            for (final Task task : tasks) {
+                if (excluded.equals(task.getName()) || excluded.equals(task.getPath())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

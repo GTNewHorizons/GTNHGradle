@@ -51,6 +51,8 @@ class ArchiveFastPathTest {
         assertFalse(packsEverything(jar -> jar.rename(name -> name + ".txt")), "rename");
         assertFalse(packsEverything(jar -> jar.into("nested")), "into");
         assertFalse(packsEverything(jar -> jar.from("src", spec -> spec.exclude("a"))), "nested exclude");
+        assertFalse(packsEverything(jar -> jar.doFirst(task -> {})), "doFirst");
+        assertFalse(packsEverything(jar -> jar.doLast(task -> {})), "doLast");
     }
 
     @Test

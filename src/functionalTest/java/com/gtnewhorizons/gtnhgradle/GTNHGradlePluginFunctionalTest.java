@@ -12,11 +12,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 import com.gtnewhorizons.retrofuturagradle.shadow.com.google.common.collect.ImmutableMap;
 import org.gradle.testkit.runner.GradleRunner;
@@ -272,7 +274,8 @@ class GTNHGradlePluginFunctionalTest {
         "false,downgradeJar,exclude(\"com/myname/mymodid/Internal*\")",
         "true,shadowJar,exclude(\"com/myname/mymodid/Internal*\")", "false,jar,into(\"nested\")",
         "false,downgradeJar,enabled = false", "false,downgradeJar,dependsOn(\"test\")",
-        "true,shadowJar,mustRunAfter(\"test\")" })
+        "true,shadowJar,mustRunAfter(\"test\")", "false,jar,doFirst { }", "false,downgradeJar,doLast { }",
+        "false,downgradeJar,(this as xyz.wagyourtail.jvmdg.gradle.task.DowngradeJar).inputFile.set(file(\"other.jar\"))" })
     void jvmDowngraderModeWithCustomJars_testsUseDowngradedClasses(boolean shadow, String task, String rule)
         throws IOException {
         setupProject("""
@@ -301,6 +304,48 @@ class GTNHGradlePluginFunctionalTest {
                 .getOutput()
                 .contains("enableMultiRelease"),
             "the tests read the class directories, so multi-release should be left alone");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "downgradeJar", ":jar" })
+    void jvmDowngraderModeWithoutTheJar_testsUseDowngradedClasses(String excluded) throws IOException {
+        setupProject("""
+            modName = MyMod
+            modId = mymodid
+            modGroup = com.myname.mymodid
+            enableModernJavaSyntax = jvmDowngrader
+            """);
+
+        final String output = createRunner("test", "-x", excluded, "--dry-run").build()
+            .getOutput();
+
+        assertTrue(output.contains(":downgradeMainClasses SKIPPED"), "test should not need the left out jar");
+        assertFalse(output.contains(":testDowngradedJar SKIPPED"), "test should not need the left out jar");
+    }
+
+    @Test
+    void jvmDowngraderModeWithClassesAddedToTheJar_keepsThemOutOfTheTests() throws IOException {
+        setupProject("""
+            modName = MyMod
+            modId = mymodid
+            modGroup = com.myname.mymodid
+            enableModernJavaSyntax = jvmDowngrader
+            """);
+        writeString(
+            new File(projectDir, "src/main/java/com/myname/mymodid/MyMod.java"),
+            "package com.myname.mymodid;\n\npublic class MyMod {}\n");
+        writeJar(new File(projectDir, "library.jar"), Map.of("example/Items.class", emptyClass("example/Items")));
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + "tasks.jar { from(zipTree(\"library.jar\")) }\n");
+
+        createRunner("testDowngradedJar").build();
+
+        final Path testJar = projectDir.toPath()
+            .resolve("build/tmp/testDowngradedJar/downgraded.jar");
+        assertTrue(jarContainsEntry(testJar, "com/myname/mymodid/MyMod.class"));
+        assertFalse(
+            jarContainsEntry(testJar, "example/Items.class"),
+            "the tests should only see the compiled classes, as with the class directories");
+        assertTrue(jarContainsEntry(findJar("-dev.jar"), "example/Items.class"));
     }
 
     private static final String PRINT_TEST_JVM_ARGS = """
@@ -817,6 +862,45 @@ class GTNHGradlePluginFunctionalTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "directory", "file" })
+    void mcmodInfoWithOtherSources_followsTheVersion(String source) throws IOException {
+        setupProject(SIMPLE_PROPERTIES_FILE);
+        writeResource("{}");
+        writeString(new File(projectDir, "src/main/resources/mcmod.info"), MCMOD_INFO);
+        Files.createDirectories(
+            projectDir.toPath()
+                .resolve("extra"));
+        final boolean directory = source.equals("directory");
+        writeString(new File(projectDir, directory ? "extra/mcmod.info" : "extra/extra.txt"), MCMOD_INFO);
+        writeString(
+            getBuildFile(),
+            SIMPLE_BUILD_FILE + "tasks.processResources { from(\""
+                + (directory ? "extra" : "extra/extra.txt")
+                + "\") { into(\"other\") } }\n");
+
+        for (final String version : List.of("1.0.0", "1.0.1")) {
+            final BuildResult result = createRunner("processMcmodInfo", "processResources")
+                .withEnvironment(ImmutableMap.of("VERSION", version))
+                .build();
+            if (directory) {
+                assertTrue(
+                    Files.readString(
+                        projectDir.toPath()
+                            .resolve("build/resources/main/other/mcmod.info"))
+                        .contains("\"version\": \"" + version + "\""),
+                    "an mcmod.info from another source should get the new version");
+            } else if (version.equals("1.0.1")) {
+                // A single file, like RFG's refmap, is no mcmod.info
+                assertEquals(
+                    TaskOutcome.UP_TO_DATE,
+                    result.task(":processResources")
+                        .getOutcome(),
+                    "a new version should not copy every resource again");
+            }
+        }
+    }
+
     @Test
     void apiJar_packsProcessedResourcesOnce() throws IOException {
         setupArchiveProject();
@@ -898,6 +982,44 @@ class GTNHGradlePluginFunctionalTest {
             .getOutput();
 
         assertFalse(output.contains(":jar SKIPPED"), "shadowJar should shadow normally when there are dependencies");
+    }
+
+    @Test
+    void shadowWithIncludedDependencies_shadowsThem() throws IOException {
+        setupProject(SHADOW_PROPERTIES_FILE);
+        writeJar(new File(projectDir, "library.jar"), Map.of("example/items.txt", "items".getBytes()));
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            tasks.shadowJar { includedDependencies.from(files("library.jar")) }
+            """);
+
+        createRunner("shadowJar").build();
+
+        try (ZipFile jar = new ZipFile(findJar("-dev.jar").toFile())) {
+            assertTrue(
+                jar.stream()
+                    .anyMatch(
+                        entry -> entry.getName()
+                            .endsWith("example/items.txt")),
+                "the included jar should be shadowed");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "dependsOn", "mustRunAfter" })
+    void jvmDowngraderModeWithShadowAndJarAfterTests_buildsTheTaskGraph(String rule) throws IOException {
+        setupProject("""
+            modName = MyMod
+            modId = mymodid
+            modGroup = com.myname.mymodid
+            enableModernJavaSyntax = jvmDowngrader
+            usesShadowedDependencies = true
+            """);
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + "tasks.jar { " + rule + "(\"test\") }\n");
+
+        final String output = createRunner("build", "--dry-run").build()
+            .getOutput();
+
+        assertTrue(output.contains(":jar SKIPPED"), output);
     }
 
     @Test
@@ -1086,14 +1208,9 @@ class GTNHGradlePluginFunctionalTest {
     @CsvSource({ "INCLUDE,2", "EXCLUDE,1", "FAIL,0" })
     void shadowWithDuplicatePaths_keepsItsDuplicatesStrategy(String strategy, int copies) throws IOException {
         setupProject(SHADOW_PROPERTIES_FILE);
-        writeResource("{}");
-        writeString(new File(projectDir, "src/main/resources/duplicate.txt"), "resources");
-        Files.createDirectories(
-            projectDir.toPath()
-                .resolve("extraOutput"));
-        writeString(new File(projectDir, "extraOutput/duplicate.txt"), "extra output");
-        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
-            sourceSets.main { output.dir("extraOutput") }
+        // The plain jar accepts them, so shadowJar has to handle them after it
+        writeDuplicatePaths("""
+            tasks.jar { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
             tasks.shadowJar { duplicatesStrategy = DuplicatesStrategy.%s }
             """.formatted(strategy));
 
@@ -1111,6 +1228,41 @@ class GTNHGradlePluginFunctionalTest {
         }
         createRunner("shadowJar").build();
         assertEquals(copies, countEntries(findJar("-dev.jar"), "duplicate.txt"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "default", "FAIL" })
+    void shadowWithDuplicatePaths_keepsThePlainJarStrategy(String strategy) throws IOException {
+        setupProject(SHADOW_PROPERTIES_FILE);
+        writeDuplicatePaths(
+            strategy.equals("FAIL") ? "tasks.jar { duplicatesStrategy = DuplicatesStrategy.FAIL }\n" : "");
+
+        final BuildResult failed = createRunner("jar").buildAndFail();
+        assertEquals(
+            TaskOutcome.FAILED,
+            failed.task(":jar")
+                .getOutcome());
+        assertTrue(
+            failed.getOutput()
+                .contains("duplicate.txt"),
+            failed.getOutput());
+        if (strategy.equals("FAIL")) {
+            // With a strategy of its own, shadowJar shouldn't need the plain jar
+            createRunner("shadowJar").build();
+            assertEquals(1, countEntries(findJar("-dev.jar"), "duplicate.txt"));
+        }
+    }
+
+    private void writeDuplicatePaths(String buildScript) throws IOException {
+        writeResource("{}");
+        writeString(new File(projectDir, "src/main/resources/duplicate.txt"), "resources");
+        Files.createDirectories(
+            projectDir.toPath()
+                .resolve("extraOutput"));
+        writeString(new File(projectDir, "extraOutput/duplicate.txt"), "extra output");
+        writeString(
+            getBuildFile(),
+            SIMPLE_BUILD_FILE + "sourceSets.main { output.dir(\"extraOutput\") }\n" + buildScript);
     }
 
     @Test
@@ -1215,6 +1367,40 @@ class GTNHGradlePluginFunctionalTest {
             return zip.getEntry(entry)
                 .getUnixMode() & 0777;
         }
+    }
+
+    private static void writeJar(File jar, Map<String, byte[]> entries) throws IOException {
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar.toPath()))) {
+            for (final Map.Entry<String, byte[]> entry : entries.entrySet()) {
+                zip.putNextEntry(new ZipEntry(entry.getKey()));
+                zip.write(entry.getValue());
+            }
+        }
+    }
+
+    /** @return A Java 8 class file with nothing in it */
+    private static byte[] emptyClass(String name) throws IOException {
+        final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
+            out.writeInt(0xCAFEBABE);
+            out.writeInt(52);
+            // Constant pool: the class and its superclass, each a name and a class entry
+            out.writeShort(5);
+            out.writeByte(1);
+            out.writeUTF(name);
+            out.writeByte(7);
+            out.writeShort(1);
+            out.writeByte(1);
+            out.writeUTF("java/lang/Object");
+            out.writeByte(7);
+            out.writeShort(3);
+            // Public, this class, superclass, then no interfaces, fields, methods or attributes
+            out.writeShort(0x21);
+            out.writeShort(2);
+            out.writeShort(4);
+            out.write(new byte[8]);
+        }
+        return bytes.toByteArray();
     }
 
     private static boolean jarContainsEntry(Path jar, String entry) throws IOException {

@@ -33,7 +33,11 @@ class BaseClassesJarTaskTest {
                 "assets/mod/lang/en_US.lang",
                 "mcmod.info",
                 "pkg/Mod.class",
-                "pkg/jvmdg/Stub.class")) {
+                "pkg/Mod$Inner.class",
+                "pkg/Mod$jvmdg$Helper.class",
+                "pkg/Other.class",
+                "dependency/Library.class",
+                "dependency/Library$Inner.class")) {
                 zip.putNextEntry(new ZipEntry(name));
                 zip.write(name.getBytes());
             }
@@ -44,6 +48,13 @@ class BaseClassesJarTaskTest {
             kotlinModule.getParentFile()
                 .toPath());
         Files.writeString(kotlinModule.toPath(), "module");
+        for (final String compiled : List.of("pkg/Mod.class", "pkg/Mod$Inner.class", "pkg/Other.class")) {
+            final File classFile = new File(classes, compiled);
+            Files.createDirectories(
+                classFile.getParentFile()
+                    .toPath());
+            Files.writeString(classFile.toPath(), compiled);
+        }
 
         final BaseClassesJarTask task = ProjectBuilder.builder()
             .withProjectDir(dir)
@@ -53,7 +64,7 @@ class BaseClassesJarTaskTest {
         final File output = new File(dir, "output.jar");
         task.getInputJar()
             .set(input);
-        task.getCompiledResources()
+        task.getCompiledFiles()
             .from(classes);
         task.getOutputJar()
             .set(output);
@@ -61,7 +72,14 @@ class BaseClassesJarTaskTest {
 
         try (ZipFile zip = new ZipFile(output)) {
             assertEquals(
-                Set.of("META-INF/mod.kotlin_module", "pkg/Mod.class", "pkg/jvmdg/Stub.class"),
+                Set.of(
+
+                    "META-INF/mod.kotlin_module",
+
+                    "pkg/Mod.class",
+                    "pkg/Mod$Inner.class",
+                    "pkg/Mod$jvmdg$Helper.class",
+                    "pkg/Other.class"),
                 zip.stream()
                     .map(ZipEntry::getName)
                     .collect(Collectors.toSet()));

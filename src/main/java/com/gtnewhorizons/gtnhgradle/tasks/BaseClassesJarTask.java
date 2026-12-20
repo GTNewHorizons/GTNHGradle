@@ -20,7 +20,8 @@ import java.util.zip.ZipFile;
 
 /**
  * Copies the base classes of a multi-release jar, so a JVM loads those from it while multi-release stays on for every
- * other jar. Resources are left out, as they would come before the ones further down the classpath.
+ * other jar. Only what the compilers wrote is kept: resources would come before the ones further down the classpath,
+ * and classes that other sources added to the jar stay out, as when tests read the class directories.
  */
 @DisableCachingByDefault(because = "Copies compressed entries as they are, cheaper than a cache lookup")
 public abstract class BaseClassesJarTask extends DefaultTask {
@@ -32,10 +33,10 @@ public abstract class BaseClassesJarTask extends DefaultTask {
     @PathSensitive(PathSensitivity.NONE)
     public abstract RegularFileProperty getInputJar();
 
-    /** @return The files compilers wrote besides classes, which are kept too */
+    /** @return The directories the compilers wrote to, only their files are kept */
     @InputFiles
     @PathSensitive(PathSensitivity.RELATIVE)
-    public abstract ConfigurableFileCollection getCompiledResources();
+    public abstract ConfigurableFileCollection getCompiledFiles();
 
     /** @return The jar to write */
     @OutputFile
@@ -50,16 +51,15 @@ public abstract class BaseClassesJarTask extends DefaultTask {
     public void copyBaseClasses() throws IOException {
         final File jar = getInputJar().get()
             .getAsFile();
-        final Set<String> compiledResources = new HashSet<>();
-        getCompiledResources().getAsFileTree()
-            .visit(file -> compiledResources.add(file.getPath()));
+        final Set<String> compiled = new HashSet<>();
+        getCompiledFiles().getAsFileTree()
+            .visit(file -> compiled.add(file.getPath()));
         final Set<String> entries = new HashSet<>();
         try (ZipFile zip = new ZipFile(jar)) {
             zip.stream()
                 .map(ZipEntry::getName)
                 .filter(
-                    name -> !name.startsWith(VERSIONS_DIR)
-                        && (name.endsWith(".class") || compiledResources.contains(name)))
+                    name -> !name.startsWith(VERSIONS_DIR) && (compiled.contains(name) || isNestedIn(compiled, name)))
                 .forEach(name -> ArchiveFastPath.addWithParents(entries, name));
         }
         ArchiveFastPath.copyEntries(
@@ -68,5 +68,11 @@ public abstract class BaseClassesJarTask extends DefaultTask {
                 .getAsFile()
                 .toPath(),
             entries);
+    }
+
+    /** @return Whether it is a class nested in a compiled one, which the downgrader may have added */
+    private static boolean isNestedIn(Set<String> compiled, String name) {
+        final int nested = name.indexOf('$', name.lastIndexOf('/') + 1);
+        return nested > 0 && name.endsWith(".class") && compiled.contains(name.substring(0, nested) + ".class");
     }
 }

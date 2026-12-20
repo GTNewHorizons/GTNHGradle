@@ -17,6 +17,7 @@ import org.gradle.api.file.DuplicatesStrategy;
 import org.gradle.api.file.FileCollection;
 import org.gradle.api.file.FilePermissions;
 import org.gradle.api.file.RegularFile;
+import org.gradle.api.plugins.JavaPlugin;
 import org.gradle.api.provider.Property;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.PathSensitivity;
@@ -125,6 +126,9 @@ public class ShadowModule implements GTNHModule {
             project.provider(
                 () -> cfgs.getByName("shadow")
                     .isEmpty() && hasSettingsOf(shadowJar.get(), jarTask.get())
+                    && !rejectsDuplicatesOf(jarTask.get(), shadowJar.get())
+                    // Before shadowJar, as the dependencies of the tests can depend on this decision
+                    && !ArchiveFastPath.runsAfter(jarTask.get(), tasks.getByName(JavaPlugin.TEST_TASK_NAME))
                     && !ArchiveFastPath.runsAfter(jarTask.get(), shadowJar.get())));
         // Decided with the task graph, running tasks can't read task dependencies
         sameJarSettings.finalizeValueOnRead();
@@ -170,12 +174,9 @@ public class ShadowModule implements GTNHModule {
         });
         // jar is intermediate when shadow is enabled - shadowJar consumes it
         tasks.named("jar", Jar.class)
-            .configure(j -> {
-                j.getArchiveClassifier()
-                    .set("dev-preshadow");
-                // Shadow's default, so that this task doesn't reject files shadowJar can handle
-                j.setDuplicatesStrategy(DuplicatesStrategy.EXCLUDE);
-            });
+            .configure(
+                j -> j.getArchiveClassifier()
+                    .set("dev-preshadow"));
 
         for (final String outgoingConfig : ImmutableList.of("runtimeElements", "apiElements")) {
             final Configuration outgoing = cfgs.getByName(outgoingConfig);
@@ -237,6 +238,17 @@ public class ShadowModule implements GTNHModule {
         // Copy actions can set permissions too
         return archiveOptions(shadowJar).equals(archiveOptions(plainJar)) && !plainJar.getRootSpec()
             .hasCustomActions();
+    }
+
+    /**
+     * Gradle's default fails on duplicates too, but then building the plain jar fails anyway, as it did without the
+     * shortcut.
+     *
+     * @return Whether the plain jar is set to fail on duplicate paths that shadowJar accepts
+     */
+    private static boolean rejectsDuplicatesOf(Jar plainJar, ShadowJar shadowJar) {
+        return plainJar.getDuplicatesStrategy() == DuplicatesStrategy.FAIL
+            && shadowJar.getDuplicatesStrategy() != DuplicatesStrategy.FAIL;
     }
 
     private static List<Object> archiveOptions(Jar task) {
@@ -396,9 +408,11 @@ public class ShadowModule implements GTNHModule {
                 return false;
             }
         }
-        return sj.getRelocators()
-            .get()
+        return sj.getIncludedDependencies()
             .isEmpty()
+            && sj.getRelocators()
+                .get()
+                .isEmpty()
             && sj.getTransformers()
                 .get()
                 .isEmpty();

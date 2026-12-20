@@ -400,8 +400,8 @@ public class JVMDowngraderModule implements GTNHModule {
 
     private void configureTestTask(Project project, GTNHGradlePlugin.GTNHExtension gtnh,
         DowngradeTasks downgradeTasks) {
-        // Tests reuse the classes downgraded in the dev jar, unless shading relocated them, the jar may lack some or
-        // building it needs the tests
+        // Tests reuse the classes downgraded in the dev jar, unless shading relocated them, the jar may lack some,
+        // building it needs the tests or the command line leaves it out
         final boolean usesShadow = gtnh.configuration.usesShadowedDependencies;
         final TaskContainer tasks = project.getTasks();
         final TaskProvider<Jar> inputJar = tasks
@@ -416,6 +416,8 @@ public class JVMDowngraderModule implements GTNHModule {
                 () -> shadowsNothing.get()
                     && ArchiveFastPath.packsEverything(inputJar.get(), ShadowModule.DEFAULT_EXCLUDES)
                     && ArchiveFastPath.packsEverything(downgradeJar.get(), Set.of())
+                    && downgrades(downgradeJar.get(), inputJar.get())
+                    && !ArchiveFastPath.isExcluded(inputJar.get(), downgradeJar.get(), tasks.getByName(TEST_JAR_TASK))
                     && !ArchiveFastPath.runsAfter(downgradeJar.get(), tasks.getByName(JavaPlugin.TEST_TASK_NAME))));
         // Decided with the task graph, running tasks can't read task dependencies
         testsUseDowngradedJar.finalizeValueOnRead();
@@ -430,10 +432,8 @@ public class JVMDowngraderModule implements GTNHModule {
             t.setDescription("Copies the base classes of the downgraded jar, for the tests");
             t.getInputJar()
                 .set(downgradeJar.flatMap(DowngradeJar::getArchiveFile));
-            t.getCompiledResources()
-                .from(
-                    packedClassesDirs.getAsFileTree()
-                        .matching(files -> files.exclude("**/*.class")));
+            t.getCompiledFiles()
+                .from(packedClassesDirs);
             t.getOutputJar()
                 .set(
                     project.getLayout()
@@ -470,6 +470,18 @@ public class JVMDowngraderModule implements GTNHModule {
                             test.getClasspath()
                                 .minus(excludedDirs)));
             });
+    }
+
+    /** @return Whether it downgrades that jar, build scripts may give it another one */
+    private static boolean downgrades(DowngradeJar downgradeJar, Jar inputJar) {
+        final RegularFile input = downgradeJar.getInputFile()
+            .getLocationOnly()
+            .getOrNull();
+        return input != null && input.getAsFile()
+            .equals(
+                inputJar.getArchiveFile()
+                    .get()
+                    .getAsFile());
     }
 
     private TaskProvider<? extends AbstractArchiveTask> configureJarTaskChain(GTNHGradlePlugin.GTNHExtension gtnh,
