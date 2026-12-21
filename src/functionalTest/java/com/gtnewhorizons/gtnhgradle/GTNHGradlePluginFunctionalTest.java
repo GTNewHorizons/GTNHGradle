@@ -634,13 +634,17 @@ class GTNHGradlePluginFunctionalTest {
         final File source = new File(projectDir, "src/main/resources/mcmod.info");
         writeResource("{}");
         writeString(new File(projectDir, "template.info"), MCMOD_INFO);
-        // The new task has to wait for what processResources waits for
+        writeString(new File(projectDir, "refmap.json"), "{}");
+        // The new task has to wait for what processResources waits for. RFG adds the mixin refmap like this.
         writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
             val generateInfo = tasks.register<Copy>("generateInfo") {
                 from("template.info") { rename { "mcmod.info" } }
                 into("src/main/resources")
             }
-            tasks.processResources { dependsOn(generateInfo) }
+            tasks.processResources {
+                dependsOn(generateInfo)
+                from(provider { layout.projectDirectory.file("refmap.json") })
+            }
             """);
 
         createRunner("processMcmodInfo", "processResources").build();
@@ -663,6 +667,7 @@ class GTNHGradlePluginFunctionalTest {
                 .getOutcome(),
             "a new version should not copy every resource again");
         assertFalse(new File(projectDir, "build/resources/main/mcmod.info").exists());
+        assertTrue(new File(projectDir, "build/resources/main/refmap.json").exists());
     }
 
     @ParameterizedTest
@@ -712,49 +717,35 @@ class GTNHGradlePluginFunctionalTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "directory", "file", "mainCopy", "uri", "mainResources" })
-    void mcmodInfoWithOtherSources_followsTheVersion(String source) throws IOException {
-        setupProject(SIMPLE_PROPERTIES_FILE);
-        writeResource("{}");
+    @ValueSource(strings = { "fallback", "override", "copy" })
+    void mcmodInfoFromOtherSources_isPackedOnce(String source) throws IOException {
+        setupArchiveProject();
         writeString(new File(projectDir, "src/main/resources/mcmod.info"), MCMOD_INFO);
         Files.createDirectories(
             projectDir.toPath()
                 .resolve("extra"));
-        final boolean directory = !source.equals("file");
-        writeString(new File(projectDir, directory ? "extra/mcmod.info" : "extra/extra.txt"), MCMOD_INFO);
-        final String from = switch (source) {
-            case "directory" -> "\"extra\"";
-            case "file" -> "\"extra/extra.txt\"";
-            case "mainCopy" -> "\"src/main/resources/mcmod.info\"";
-            case "uri" -> "file(\"extra/mcmod.info\").toURI().toString()";
-            case "mainResources" -> "sourceSets.main.get().resources";
+        writeString(new File(projectDir, "extra/mcmod.info"), MCMOD_INFO.replace("placeholder", "extra"));
+        writeString(getBuildFile(), Files.readString(getBuildFile().toPath()) + """
+            tasks.processResources { from("extra") { %s } }
+            """.formatted(switch (source) {
+            case "fallback" -> "duplicatesStrategy = DuplicatesStrategy.EXCLUDE";
+            case "override" -> "duplicatesStrategy = DuplicatesStrategy.INCLUDE";
+            case "copy" -> "into(\"other\")";
             default -> throw new AssertionError(source);
-        };
-        writeString(
-            getBuildFile(),
-            SIMPLE_BUILD_FILE + "tasks.processResources { from(" + from + ") { into(\"other\") } }\n");
+        }));
 
         for (final String version : List.of("1.0.0", "1.0.1")) {
-            final BuildResult result = createRunner("processMcmodInfo", "processResources")
-                .withEnvironment(ImmutableMap.of("VERSION", version))
+            createRunner("jar").withEnvironment(ImmutableMap.of("VERSION", version))
                 .build();
-            if (directory) {
-                assertTrue(
-                    Files.readString(
-                        projectDir.toPath()
-                            .resolve("build/resources/main/other/mcmod.info"))
-                        .contains("\"version\": \"" + version + "\""),
-                    "an mcmod.info from another source should get the new version");
-                assertFalse(
-                    new File(projectDir, "build/resources/main/mcmod.info").exists(),
-                    "processMcmodInfo should still write the main one");
-            } else if (version.equals("1.0.1")) {
-                // A single file, like RFG's refmap, is no mcmod.info
-                assertEquals(
-                    TaskOutcome.UP_TO_DATE,
-                    result.task(":processResources")
-                        .getOutcome(),
-                    "a new version should not copy every resource again");
+
+            final String expected = "{\"modid\": \"mymodid\", \"version\": \"" + version + "\", \"url\": \"%s\"}";
+            final Path jar = findJar(version + "-predowngrade.jar");
+            assertEquals(1, countEntries(jar, "mcmod.info"));
+            assertEquals(
+                expected.formatted(source.equals("override") ? "extra" : "placeholder"),
+                readEntry(jar, "mcmod.info").trim());
+            if (source.equals("copy")) {
+                assertEquals(expected.formatted("extra"), readEntry(jar, "other/mcmod.info").trim());
             }
         }
     }
