@@ -678,10 +678,13 @@ public class JVMDowngraderModule implements GTNHModule {
     }
 
     private static boolean hasArchiveCustomizations(DowngradeJar task, Set<String> defaultCopyActions) {
-        // Entries keep the compression they already have, and get Gradle's default timestamp and permissions
+        // Entries keep the compression they already have, their empty directories and UTF-8 names, and get Gradle's
+        // default timestamp and permissions
         if (task.getEntryCompression() != ZipEntryCompression.DEFLATED || ArchiveFastPath.entryTimestamp(task) != null
             || !hasPermissions(task.getFilePermissions(), UnixStat.DEFAULT_FILE_PERM)
-            || !hasPermissions(task.getDirPermissions(), UnixStat.DEFAULT_DIR_PERM)) {
+            || !hasPermissions(task.getDirPermissions(), UnixStat.DEFAULT_DIR_PERM)
+            || !task.getIncludeEmptyDirs()
+            || !"UTF-8".equals(task.getMetadataCharset())) {
             return true;
         }
         final org.gradle.api.java.archives.Manifest manifest = task.getManifest()
@@ -715,17 +718,15 @@ public class JVMDowngraderModule implements GTNHModule {
                         && !spec.getDestPath()
                             .getPathString()
                             .isEmpty());
+                // Anything but the manifest, even an empty directory
                 spec.getSource()
-                    .visit(details -> {
-                        if (!details.isDirectory()) {
-                            customized[0] |= !details.getFile()
-                                .equals(generatedManifest)
-                                || !spec.getDestPath()
-                                    .append(details.getRelativePath())
-                                    .getPathString()
-                                    .equals(JarFile.MANIFEST_NAME);
-                        }
-                    });
+                    .visit(
+                        details -> customized[0] |= !details.getFile()
+                            .equals(generatedManifest)
+                            || !spec.getDestPath()
+                                .append(details.getRelativePath())
+                                .getPathString()
+                                .equals(JarFile.MANIFEST_NAME));
             });
         return customized[0];
     }

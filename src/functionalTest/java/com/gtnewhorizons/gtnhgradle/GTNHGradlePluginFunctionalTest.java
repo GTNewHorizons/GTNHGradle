@@ -217,17 +217,28 @@ class GTNHGradlePluginFunctionalTest {
 
     @ParameterizedTest
     @CsvSource({ "downgradeJar,manifest", "downgradeJar,from", "downgradeJar,exclude", "downgradeApiJar,from",
-        "downgradeJar,storedCompression", "downgradeJar,permissions" })
+        "downgradeJar,storedCompression", "downgradeJar,permissions", "downgradeJar,emptyDirectory",
+        "downgradeJar,noEmptyDirectories", "downgradeJar,metadataCharset" })
     void downgradedArchives_keepCustomizations(String task, String rule) throws IOException {
         setupArchiveProject();
+        Files.createDirectories(new File(projectDir, "empty/folder").toPath());
+        writeString(new File(projectDir, "src/main/resources/caf\u00e9.txt"), "named in windows-1252");
         final String configuration = switch (rule) {
             case "manifest" -> "manifest.attributes(\"Custom-Attribute\" to \"preserved\")";
             case "from" -> "from(\"extra.txt\")";
             case "exclude" -> "exclude(\"pack.mcmeta\")";
             case "storedCompression" -> "entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED";
             case "permissions" -> "filePermissions { unix(\"600\") }";
+            case "emptyDirectory" -> "from(\"empty\")";
+            case "noEmptyDirectories" -> "includeEmptyDirs = false";
+            case "metadataCharset" -> "setMetadataCharset(\"windows-1252\")";
             default -> throw new AssertionError(rule);
         };
+        if (rule.equals("noEmptyDirectories")) {
+            writeString(
+                getBuildFile(),
+                Files.readString(getBuildFile().toPath()) + "\ntasks.jar { from(\"empty\") }\n");
+        }
         writeString(
             getBuildFile(),
             Files.readString(getBuildFile().toPath())
@@ -245,6 +256,13 @@ class GTNHGradlePluginFunctionalTest {
             reused.getOutput()
                 .contains("Reusing configuration cache"),
             reused.getOutput());
+        if (rule.equals("metadataCharset")) {
+            // Java reads such names as UTF-8, so look at the bytes: é is one byte in windows-1252, two in UTF-8
+            assertTrue(
+                new String(Files.readAllBytes(findJar(suffix)), java.nio.charset.StandardCharsets.ISO_8859_1)
+                    .contains("caf\u00e9.txt"));
+            return;
+        }
         try (java.util.jar.JarFile jar = new java.util.jar.JarFile(findJar(suffix).toFile())) {
             switch (rule) {
                 case "manifest" -> assertEquals(
@@ -260,6 +278,11 @@ class GTNHGradlePluginFunctionalTest {
                     jar.getEntry("pack.mcmeta")
                         .getMethod());
                 case "permissions" -> assertEquals(0600, readPermissions(findJar(suffix), "pack.mcmeta"));
+                case "emptyDirectory" -> assertTrue(jar.getEntry("folder/") != null);
+                case "noEmptyDirectories" -> {
+                    assertTrue(jarContainsEntry(findJar("1.0.0-predowngrade.jar"), "folder/"));
+                    assertFalse(jar.getEntry("folder/") != null);
+                }
             }
             if (task.equals("downgradeApiJar")) {
                 assertTrue(jar.getEntry("LICENSE") != null, "API resources should pass through the downgrade");
