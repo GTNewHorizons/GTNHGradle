@@ -3,10 +3,11 @@ plugins {
     id("com.palantir.git-version") version "4.3.0"
     `maven-publish`
     id("com.diffplug.spotless") version "8.10.2"
-    id("com.github.gmazzo.buildconfig") version "6.1.0"
+    id("com.github.gmazzo.buildconfig") version "6.1.2"
 }
 
-val gitVersion: groovy.lang.Closure<String> by extra
+@Suppress("UNCHECKED_CAST")
+val gitVersion = extra["gitVersion"] as groovy.lang.Closure<String>
 
 group = "com.gtnewhorizons"
 val detectedVersion: String = System.getenv("VERSION") ?: gitVersion()
@@ -56,7 +57,7 @@ dependencies {
     api(pluginDep("com.palantir.git-version", "4.3.0"))
     api(pluginDep("org.jetbrains.gradle.plugin.idea-ext", "1.4.1"))
     api(pluginDep("de.undercouch.download", "5.7.0"))
-    api(pluginDep("com.github.gmazzo.buildconfig", "6.1.0"))
+    api(pluginDep("com.github.gmazzo.buildconfig", "6.1.2"))
     api(pluginDep("com.modrinth.minotaur", "2.9.0"))
     api(pluginDep("net.darkhax.curseforgegradle", "1.3.33"))
 
@@ -115,7 +116,7 @@ spotless {
         removeUnusedImports()
         forbidWildcardImports()
         trimTrailingWhitespace()
-        eclipse("4.37.0").configFile("spotless.eclipseformat.xml")
+        eclipse("4.37").configFile("spotless.eclipseformat.xml")
     }
 }
 
@@ -165,7 +166,7 @@ configurations["functionalTestImplementation"].extendsFrom(configurations["testI
 configurations["functionalTestAnnotationProcessor"].extendsFrom(configurations["testAnnotationProcessor"])
 
 // Add a task to run the functional tests
-val functionalTest by tasks.registering(Test::class) {
+val functionalTest = tasks.register<Test>("functionalTest") {
     testClassesDirs = functionalTestSourceSet.output.classesDirs
     classpath = functionalTestSourceSet.runtimeClasspath
     useJUnitPlatform()
