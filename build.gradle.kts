@@ -62,12 +62,6 @@ dependencies {
 
     api(pluginDep("xyz.wagyourtail.jvmdowngrader", "2.0.1"))
 
-    // these are made optional, so that users can decide which version they want to use, as the version used in
-    // GTNHGradle is always out-of-date.
-    compileOnly(pluginDep("org.jetbrains.kotlin.jvm", "2.2.21"))
-    compileOnly(pluginDep("org.jetbrains.kotlin.kapt", "2.2.21"))
-    compileOnly(pluginDep("com.google.devtools.ksp", "2.2.21-2.0.5"))
-
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
