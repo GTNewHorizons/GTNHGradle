@@ -5,9 +5,18 @@ package com.gtnewhorizons.gtnhgradle;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.Writer;
 import java.io.FileWriter;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 
 import com.gtnewhorizons.retrofuturagradle.shadow.com.google.common.collect.ImmutableMap;
 import org.gradle.testkit.runner.GradleRunner;
@@ -16,6 +25,11 @@ import org.gradle.testkit.runner.TaskOutcome;
 import org.gradle.testkit.runner.UnexpectedBuildFailure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -117,13 +131,37 @@ class GTNHGradlePluginFunctionalTest {
         }
     }
 
+    /** Project setups with their dependencies downloaded, for --offline builds */
+    private static final Set<String> CACHED_SETUPS = new HashSet<>();
+
     private GradleRunner createRunner(String... args) {
+        final List<String> arguments = List.of(args);
+        if (arguments.contains("--offline") && CACHED_SETUPS.add(readProperties())) {
+            // A fresh TestKit home, like on CI, has nothing cached yet
+            createOnlineRunner(
+                arguments.stream()
+                    .filter(argument -> !argument.equals("--offline"))
+                    .toList())
+                .build();
+        }
+        return createOnlineRunner(arguments);
+    }
+
+    private GradleRunner createOnlineRunner(List<String> args) {
         return GradleRunner.create()
             .withEnvironment(ImmutableMap.of("VERSION", "1.0.0"))
             .withArguments(args)
             .forwardOutput()
             .withPluginClasspath()
             .withProjectDir(projectDir);
+    }
+
+    private String readProperties() {
+        try {
+            return Files.readString(getPropertiesFile().toPath());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private void setupProject(String propertiesContent) throws IOException {
@@ -151,6 +189,228 @@ class GTNHGradlePluginFunctionalTest {
         assertTrue(output.contains("shadeDowngradedApi"), "shadeDowngradedApi task should be registered");
         assertTrue(output.contains("downgradeMainClasses"), "downgradeMainClasses task should be registered");
         assertTrue(output.contains("downgradeTestClasses"), "downgradeTestClasses task should be registered");
+    }
+
+    @Test
+    void jvmDowngraderMode_declaresClassOutputsOnACleanTree() throws IOException {
+        setupProject("""
+            modName = MyMod
+            modId = mymodid
+            modGroup = com.myname.mymodid
+            enableModernJavaSyntax = jvmDowngrader
+            """);
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            tasks.register("printDowngradeOutputs") {
+                val outputs = listOf("downgradeMainClasses", "downgradeTestClasses")
+                    .map { name -> name + "=" + tasks.named(name).get().outputs.files.files.map { it.name } }
+                doLast { outputs.forEach { println(it) } }
+            }
+            """);
+
+        // Nothing is compiled yet, the tests would find no classes if the outputs were missing
+        final String output = createRunner("printDowngradeOutputs").build()
+            .getOutput();
+
+        assertTrue(output.contains("downgradeMainClasses=[main]"), output);
+        assertTrue(output.contains("downgradeTestClasses=[test]"), output);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "downgradeJar,manifest", "downgradeJar,from", "downgradeJar,exclude", "downgradeApiJar,from",
+        "downgradeJar,storedCompression", "downgradeJar,permissions", "downgradeJar,emptyDirectory",
+        "downgradeJar,noEmptyDirectories", "downgradeJar,metadataCharset" })
+    void downgradedArchives_keepCustomizations(String task, String rule) throws IOException {
+        setupArchiveProject();
+        Files.createDirectories(new File(projectDir, "empty/folder").toPath());
+        writeString(new File(projectDir, "src/main/resources/caf\u00e9.txt"), "named in windows-1252");
+        final String configuration = switch (rule) {
+            case "manifest" -> "manifest.attributes(\"Custom-Attribute\" to \"preserved\")";
+            case "from" -> "from(\"extra.txt\")";
+            case "exclude" -> "exclude(\"pack.mcmeta\")";
+            case "storedCompression" -> "entryCompression = org.gradle.api.tasks.bundling.ZipEntryCompression.STORED";
+            case "permissions" -> "filePermissions { unix(\"600\") }";
+            case "emptyDirectory" -> "from(\"empty\")";
+            case "noEmptyDirectories" -> "includeEmptyDirs = false";
+            case "metadataCharset" -> "setMetadataCharset(\"windows-1252\")";
+            default -> throw new AssertionError(rule);
+        };
+        if (rule.equals("noEmptyDirectories")) {
+            writeString(
+                getBuildFile(),
+                Files.readString(getBuildFile().toPath()) + "\ntasks.jar { from(\"empty\") }\n");
+        }
+        writeString(
+            getBuildFile(),
+            Files.readString(getBuildFile().toPath())
+                + "\ntasks.named<xyz.wagyourtail.jvmdg.gradle.task.DowngradeJar>(\""
+                + task
+                + "\") {\n"
+                + configuration
+                + "\n}\n");
+        createRunner(task).build();
+        createRunner(task, "--configuration-cache", "--offline").build();
+        final String suffix = task.equals("downgradeJar") ? "-dev.jar" : "-api.jar";
+        Files.delete(findJar(suffix));
+        final BuildResult reused = createRunner(task, "--configuration-cache", "--offline").build();
+        assertTrue(
+            reused.getOutput()
+                .contains("Reusing configuration cache"),
+            reused.getOutput());
+        if (rule.equals("metadataCharset")) {
+            // Java reads such names as UTF-8, so look at the bytes: é is one byte in windows-1252, two in UTF-8
+            assertTrue(
+                new String(Files.readAllBytes(findJar(suffix)), java.nio.charset.StandardCharsets.ISO_8859_1)
+                    .contains("caf\u00e9.txt"));
+            return;
+        }
+        try (java.util.jar.JarFile jar = new java.util.jar.JarFile(findJar(suffix).toFile())) {
+            switch (rule) {
+                case "manifest" -> assertEquals(
+                    "preserved",
+                    jar.getManifest()
+                        .getMainAttributes()
+                        .getValue("Custom-Attribute"));
+                case "from" -> assertTrue(jar.getEntry("extra.txt") != null);
+                case "exclude" -> assertFalse(jar.getEntry("pack.mcmeta") != null);
+                // Copying the downgraded entries over keeps them deflated, so this has to be packaged normally
+                case "storedCompression" -> assertEquals(
+                    java.util.zip.ZipEntry.STORED,
+                    jar.getEntry("pack.mcmeta")
+                        .getMethod());
+                case "permissions" -> assertEquals(0600, readPermissions(findJar(suffix), "pack.mcmeta"));
+                case "emptyDirectory" -> assertTrue(jar.getEntry("folder/") != null);
+                case "noEmptyDirectories" -> {
+                    assertTrue(jarContainsEntry(findJar("1.0.0-predowngrade.jar"), "folder/"));
+                    assertFalse(jar.getEntry("folder/") != null);
+                }
+            }
+            if (task.equals("downgradeApiJar")) {
+                assertTrue(jar.getEntry("LICENSE") != null, "API resources should pass through the downgrade");
+            }
+        }
+    }
+
+    private void setupArchiveProject() throws IOException {
+        setupProject("""
+            modName = MyMod
+            modId = mymodid
+            modGroup = com.myname.mymodid
+            apiPackage = api
+            enableModernJavaSyntax = jvmDowngrader
+            """);
+        Files.createDirectories(new File(projectDir, "src/main/java/com/myname/mymodid/api").toPath());
+        writeResource("{}");
+        writeString(new File(projectDir, "extra.txt"), "extra resource");
+        writeString(new File(projectDir, "Api.java"), "package com.myname.mymodid.api; public interface Api {}\n");
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            // This fixture packages resources only, so it does not need compiler stubs.
+            configurations.named("compileOnly") { dependencies.clear() }
+            tasks.named<org.gradle.jvm.tasks.Jar>("apiJar") {
+                from("extra.txt") { rename { "LICENSE" } }
+                from("Api.java") { into("com/myname/mymodid/api") }
+            }
+            tasks.withType<xyz.wagyourtail.jvmdg.gradle.task.DowngradeJar>().configureEach {
+                classpath = files()
+                isPreserveFileTimestamps = false
+                isReproducibleFileOrder = true
+            }
+            """);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "downgradeJar,fast", "downgradeJar,fallback", "downgradeApiJar,fast", "downgradeApiJar,fallback" })
+    void downgradedArchives_preserveTaskCallbacks(String task, String mode) throws IOException {
+        setupArchiveProject();
+        final String configuration = """
+            tasks.named<org.gradle.api.tasks.bundling.AbstractArchiveTask>("%s") {
+                val marker = layout.buildDirectory.file("callbacks.txt")
+                val output = archiveFile
+                doFirst {
+                    marker.get().asFile.apply { parentFile.mkdirs(); writeText("before\\n") }
+                }
+                doLast {
+                    check(output.get().asFile.isFile)
+                    marker.get().asFile.appendText("after\\n")
+                }
+                %s
+            }
+            """.formatted(task, mode.equals("fallback") ? "exclude(\"pack.mcmeta\", \"LICENSE\")" : "");
+        writeString(getBuildFile(), Files.readString(getBuildFile().toPath()) + configuration);
+        final BuildResult first = createRunner(task, "--info").build();
+        final Path marker = new File(projectDir, "build/callbacks.txt").toPath();
+        assertEquals("before\nafter\n", Files.readString(marker));
+        final String fastLog = "Downgrading directly into";
+        assertEquals(
+            mode.equals("fast"),
+            first.getOutput()
+                .contains(fastLog),
+            first.getOutput());
+
+        createRunner(task, "--configuration-cache", "--offline").build();
+        Files.delete(findJar(task.equals("downgradeApiJar") ? "-api.jar" : "-dev.jar"));
+        Files.delete(marker);
+        final BuildResult reused = createRunner(task, "--configuration-cache", "--offline", "--info").build();
+        assertTrue(
+            reused.getOutput()
+                .contains("Reusing configuration cache"),
+            reused.getOutput());
+        assertEquals(
+            mode.equals("fast"),
+            reused.getOutput()
+                .contains(fastLog),
+            reused.getOutput());
+        assertEquals("before\nafter\n", Files.readString(marker));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "downgradeJar", "downgradeApiJar" })
+    void downgradedArchives_preserveAddonScriptCallbacks(String task) throws IOException {
+        setupArchiveProject();
+        writeString(new File(projectDir, "addon.gradle"), """
+            tasks.withType(Jar).configureEach {
+                doFirst { println "before " + it.name }
+                doLast { println "after " + it.name }
+            }
+            """);
+        final String output = createRunner(task, "--info").build()
+            .getOutput();
+        final String fastLog = "Downgrading directly into";
+        assertTrue(output.contains(fastLog), output);
+        final int before = output.indexOf("before " + task + System.lineSeparator());
+        final int after = output.indexOf("after " + task + System.lineSeparator());
+        assertTrue(before >= 0 && before < output.indexOf(fastLog) && output.indexOf(fastLog) < after, output);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "downgradeJar", "downgradeApiJar" })
+    void downgradedArchives_areReproducible(String task) throws IOException {
+        setupArchiveProject();
+        final BuildResult first = createRunner(task, "--info").build();
+        assertTrue(
+            first.getOutput()
+                .contains("Downgrading directly into"),
+            first.getOutput());
+        final Path jar = findJar(task.equals("downgradeJar") ? "-dev.jar" : "-api.jar");
+        final byte[] expected = Files.readAllBytes(jar);
+
+        createRunner(task, "--rerun-tasks", "--offline").build();
+        assertArrayEquals(expected, Files.readAllBytes(jar));
+        createRunner(task, "--configuration-cache", "--offline").build();
+        Files.delete(jar);
+        final BuildResult reused = createRunner(task, "--configuration-cache", "--offline", "--info").build();
+        assertTrue(
+            reused.getOutput()
+                .contains("Reusing configuration cache"),
+            reused.getOutput());
+        assertTrue(
+            reused.getOutput()
+                .contains("Downgrading directly into"),
+            reused.getOutput());
+        assertArrayEquals(expected, Files.readAllBytes(jar));
+        if (task.equals("downgradeApiJar")) {
+            assertTrue(jarContainsEntry(jar, "LICENSE"));
+            assertTrue(jarContainsEntry(jar, "com/myname/mymodid/api/Api.java"));
+        }
     }
 
     @Test
@@ -331,5 +591,291 @@ class GTNHGradlePluginFunctionalTest {
             result.getOutput()
                 .contains("downgradeJar"),
             "jvmDowngraderMultiReleaseVersions=21,25 should auto-bump toolchain to 25");
+    }
+
+    @Test
+    void wildcardImportCheck_failsUntilFixed() throws IOException {
+        setupProject(SIMPLE_PROPERTIES_FILE);
+        final File sources = new File(projectDir, "src/main/java/com/myname/mymodid");
+        final File good = new File(sources, "Good.java");
+        final File bad = new File(sources, "Bad.java");
+        // These sources have wildcard imports on purpose, which Spotless rejects
+        // spotless:off
+        writeString(good, """
+            package com.myname.mymodid;
+
+            import static java.lang.Math.*;
+
+            public class Good {}
+            """);
+        writeString(bad, """
+            package com.myname.mymodid;
+
+            import java.util.
+                List;
+            import java.util.*;
+
+            public class Bad {}
+            """);
+        // spotless:on
+
+        final String dryRun = createRunner("check", "--dry-run").build()
+            .getOutput();
+        assertTrue(dryRun.contains(":checkWildcardImportsMain SKIPPED"), "check should run the wildcard import check");
+        assertFalse(dryRun.contains(":checkstyleMain"), "Checkstyle should not be used anymore");
+
+        assertTrue(
+            createRunner("checkWildcardImportsMain").buildAndFail()
+                .getOutput()
+                .contains("Bad.java:5: import java.util.*;"),
+            "The wildcard import should be reported");
+
+        // Only Good.java is read again, the result for Bad.java comes from the previous run
+        writeString(good, "package com.myname.mymodid;\n\npublic class Good {}\n");
+        assertTrue(
+            createRunner("checkWildcardImportsMain").buildAndFail()
+                .getOutput()
+                .contains("Bad.java:5: import java.util.*;"),
+            "The wildcard import in the unchanged file should still be reported");
+
+        writeString(bad, "package com.myname.mymodid;\n\nimport java.util.List;\n\npublic class Bad {}\n");
+        createRunner("checkWildcardImportsMain").build();
+        assertEquals(
+            TaskOutcome.UP_TO_DATE,
+            createRunner("checkWildcardImportsMain").build()
+                .task(":checkWildcardImportsMain")
+                .getOutcome());
+    }
+
+    private static final String MCMOD_INFO = """
+        {"modid": "${modId}", "version": "${modVersion}", "url": "placeholder"}
+        """;
+
+    @Test
+    void mcmodInfo_isExpandedOutsideProcessResources() throws IOException {
+        setupProject(SIMPLE_PROPERTIES_FILE);
+        final File source = new File(projectDir, "src/main/resources/mcmod.info");
+        writeResource("{}");
+        writeString(new File(projectDir, "template.info"), MCMOD_INFO);
+        writeString(new File(projectDir, "refmap.json"), "{}");
+        // The new task has to wait for what processResources waits for. RFG adds the mixin refmap like this.
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            val generateInfo = tasks.register<Copy>("generateInfo") {
+                from("template.info") { rename { "mcmod.info" } }
+                into("src/main/resources")
+            }
+            tasks.processResources {
+                dependsOn(generateInfo)
+                from(provider { layout.projectDirectory.file("refmap.json") })
+            }
+            """);
+
+        createRunner("processMcmodInfo", "processResources").build();
+        assertTrue(source.isFile());
+        final File expanded = new File(projectDir, "build/generated/resources/mcmodInfo/mcmod.info");
+        assertEquals(
+            "{\"modid\": \"mymodid\", \"version\": \"1.0.0\", \"url\": \"placeholder\"}",
+            Files.readString(expanded.toPath())
+                .trim());
+
+        final BuildResult newVersion = createRunner("processMcmodInfo", "processResources")
+            .withEnvironment(ImmutableMap.of("VERSION", "1.0.1"))
+            .build();
+        assertTrue(
+            Files.readString(expanded.toPath())
+                .contains("1.0.1"));
+        assertEquals(
+            TaskOutcome.UP_TO_DATE,
+            newVersion.task(":processResources")
+                .getOutcome(),
+            "a new version should not copy every resource again");
+        assertFalse(new File(projectDir, "build/resources/main/mcmod.info").exists());
+        assertTrue(new File(projectDir, "build/resources/main/refmap.json").exists());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "filter", "exclude", "from", "otherFile" })
+    void mcmodInfo_followsTheRulesOfProcessResources(String rule) throws IOException {
+        setupProject(SIMPLE_PROPERTIES_FILE);
+        writeResource("version @VERSION@");
+        final File directory = new File(projectDir, rule.equals("from") ? "meta" : "src/main/resources");
+        Files.createDirectories(directory.toPath());
+        writeString(new File(directory, "mcmod.info"), MCMOD_INFO);
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + """
+            val modVersion = version.toString()
+            tasks.processResources {
+                %s
+            }
+            """.formatted(switch (rule) {
+            case "filter" -> "filesMatching(\"mcmod.info\") { filter { it.replace(\"placeholder\", \"filtered\") } }";
+            case "exclude" -> "exclude(\"mcmod.info\")";
+            case "from" -> "from(\"meta\")";
+            // Doesn't declare the version as an input
+            case "otherFile" -> "filesMatching(\"pack.mcmeta\") { filter { it.replace(\"@VERSION@\", modVersion) } }";
+            default -> throw new AssertionError(rule);
+        }));
+
+        for (final String version : List.of("1.0.0", "1.0.1")) {
+            createRunner("processResources", "processMcmodInfo").withEnvironment(ImmutableMap.of("VERSION", version))
+                .build();
+
+            assertFalse(new File(projectDir, "build/generated/resources/mcmodInfo/mcmod.info").exists());
+            final File processed = new File(projectDir, "build/resources/main/mcmod.info");
+            if (rule.equals("exclude")) {
+                assertFalse(processed.exists());
+                continue;
+            }
+            assertEquals(
+                "{\"modid\": \"mymodid\", \"version\": \"%s\", \"url\": \"%s\"}"
+                    .formatted(version, rule.equals("filter") ? "filtered" : "placeholder"),
+                Files.readString(processed.toPath())
+                    .trim());
+            if (rule.equals("otherFile")) {
+                assertEquals(
+                    "version " + version,
+                    Files.readString(new File(projectDir, "build/resources/main/pack.mcmeta").toPath())
+                        .trim());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "fallback", "override", "copy" })
+    void mcmodInfoFromOtherSources_isPackedOnce(String source) throws IOException {
+        setupArchiveProject();
+        writeString(new File(projectDir, "src/main/resources/mcmod.info"), MCMOD_INFO);
+        Files.createDirectories(
+            projectDir.toPath()
+                .resolve("extra"));
+        writeString(new File(projectDir, "extra/mcmod.info"), MCMOD_INFO.replace("placeholder", "extra"));
+        writeString(getBuildFile(), Files.readString(getBuildFile().toPath()) + """
+            tasks.processResources { from("extra") { %s } }
+            """.formatted(switch (source) {
+            case "fallback" -> "duplicatesStrategy = DuplicatesStrategy.EXCLUDE";
+            case "override" -> "duplicatesStrategy = DuplicatesStrategy.INCLUDE";
+            case "copy" -> "into(\"other\")";
+            default -> throw new AssertionError(source);
+        }));
+
+        for (final String version : List.of("1.0.0", "1.0.1")) {
+            createRunner("jar").withEnvironment(ImmutableMap.of("VERSION", version))
+                .build();
+
+            final String expected = "{\"modid\": \"mymodid\", \"version\": \"" + version + "\", \"url\": \"%s\"}";
+            final Path jar = findJar(version + "-predowngrade.jar");
+            assertEquals(1, countEntries(jar, "mcmod.info"));
+            assertEquals(
+                expected.formatted(source.equals("override") ? "extra" : "placeholder"),
+                readEntry(jar, "mcmod.info").trim());
+            if (source.equals("copy")) {
+                assertEquals(expected.formatted("extra"), readEntry(jar, "other/mcmod.info").trim());
+            }
+        }
+    }
+
+    @Test
+    void apiJar_packsProcessedResourcesOnce() throws IOException {
+        setupArchiveProject();
+        final File resources = new File(projectDir, "src/main/resources/com/myname/mymodid/api");
+        Files.createDirectories(resources.toPath());
+        writeString(new File(resources, "metadata.json"), "original");
+        writeString(getBuildFile(), Files.readString(getBuildFile().toPath()) + """
+            tasks.processResources { filesMatching("**/metadata.json") { filter { "processed" } } }
+            """);
+
+        createRunner("apiJar").build();
+
+        final Path jar = findJar("-api-predowngrade.jar");
+        assertEquals("processed", readEntry(jar, "com/myname/mymodid/api/metadata.json").trim());
+        assertEquals(1, countEntries(jar, "com/myname/mymodid/api/metadata.json"));
+        assertTrue(jarContainsEntry(jar, "com/myname/mymodid/api/Api.java"));
+    }
+
+    @Test
+    void wildcardImportCheck_keepsResultsForMatchingPathsInDifferentRoots() throws IOException {
+        setupProject(SIMPLE_PROPERTIES_FILE);
+        final File first = new File(projectDir, "src/main/java/com/myname/mymodid/Imports.java");
+        final File second = new File(projectDir, "src/extra/java/com/myname/mymodid/Imports.java");
+        Files.createDirectories(
+            second.getParentFile()
+                .toPath());
+        writeString(getBuildFile(), SIMPLE_BUILD_FILE + "\nsourceSets.main { java.srcDir(\"src/extra/java\") }\n");
+        // spotless:off
+        writeString(first, "package com.myname.mymodid;\nimport java.util.*;\nclass First {}\n");
+        // spotless:on
+        writeString(second, "package com.myname.mymodid;\nclass Second {}\n");
+        final String failed = createRunner("checkWildcardImportsMain").buildAndFail()
+            .getOutput();
+        assertTrue(failed.contains(first + ":2: import java.util.*;"), failed);
+
+        writeString(first, "package com.myname.mymodid;\nclass First {}\n");
+        createRunner("checkWildcardImportsMain").build();
+        // spotless:off
+        writeString(second, "package com.myname.mymodid;\nimport java.io.*;\nclass Second {}\n");
+        // spotless:on
+        final String changed = createRunner("checkWildcardImportsMain").buildAndFail()
+            .getOutput();
+        assertTrue(changed.contains(second + ":2: import java.io.*;"), changed);
+        Files.delete(first.toPath());
+        assertTrue(
+            createRunner("checkWildcardImportsMain").buildAndFail()
+                .getOutput()
+                .contains(second + ":2: import java.io.*;"));
+    }
+
+    private File writeResource(String content) throws IOException {
+        Files.createDirectories(
+            projectDir.toPath()
+                .resolve("src/main/resources"));
+        final File resource = new File(projectDir, "src/main/resources/pack.mcmeta");
+        writeString(resource, content);
+        return resource;
+    }
+
+    private Path findJar(String suffix) throws IOException {
+        final Path libs = projectDir.toPath()
+            .resolve("build/libs");
+        try (Stream<Path> jars = Files.list(libs)) {
+            return jars.filter(
+                jar -> jar.getFileName()
+                    .toString()
+                    .endsWith(suffix))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No jar ending in " + suffix + " in " + libs));
+        }
+    }
+
+    private static String readEntry(Path jar, String entry) throws IOException {
+        try (ZipFile zip = new ZipFile(jar.toFile())) {
+            return new String(
+                zip.getInputStream(zip.getEntry(entry))
+                    .readAllBytes());
+        }
+    }
+
+    private static int countEntries(Path jar, String name) throws IOException {
+        int count = 0;
+        try (ZipInputStream zip = new ZipInputStream(Files.newInputStream(jar))) {
+            for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+                count += entry.getName()
+                    .equals(name) ? 1 : 0;
+            }
+        }
+        return count;
+    }
+
+    private static int readPermissions(Path jar, String entry) throws IOException {
+        // Java's own zip classes don't read them
+        try (var zip = new com.gtnewhorizons.retrofuturagradle.shadow.org.apache.commons.compress.archivers.zip.ZipFile(
+            jar)) {
+            return zip.getEntry(entry)
+                .getUnixMode() & 0777;
+        }
+    }
+
+    private static boolean jarContainsEntry(Path jar, String entry) throws IOException {
+        try (ZipFile zip = new ZipFile(jar.toFile())) {
+            return zip.getEntry(entry) != null;
+        }
     }
 }
